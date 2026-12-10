@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "harpe-svr"
+version = "0.1.0"
+description = "Unified, accelerated Python package and CLI for Kadonaga lab HARPE-derived core promoter SVR models (DPR, TATA, Inr/TCT)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "harpe-svr contributors" },
+]
+keywords = [
+    "bioinformatics",
+    "genomics",
+    "core-promoter",
+    "HARPE",
+    "SVR",
+    "SVM",
+    "DPR",
+    "TATA",
+    "Inr",
+    "TCT",
+    "transcription",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "numba>=0.59",
+    "click>=8.1",
+    "pooch>=1.8",
+    "rds2py>=0.5",
+    "joblib>=1.3",
+    "scikit-learn>=1.3",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "cupy-cuda12x>=13.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+harpe-svr = "harpe_svr.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harpe_svr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

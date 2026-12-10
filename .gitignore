@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.npz
+*.model
+*.model.gz
+*.SVR
+*.tar.gz
+.DS_Store
