@@ -31,6 +31,7 @@ class ModelSpec:
     doi: str
     pmcid: str
     description: str
+    sha256: str | None = None
 
 
 _GSE139635_BASE = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE139nnn/GSE139635/suppl"
@@ -48,6 +49,13 @@ _PMC_2023 = "PMC10270198"
 _PAPER_2026 = "Rhyne-Carrigg et al., Genes & Development 40 (2026)"
 _DOI_2026 = "10.1101/gad.353623.125"
 _PMC_2026 = "PMC12700081"
+
+
+_SHA256_SVRB = "2c7f7e4b27660ae0e7c91834be65a40da4e9378b213196e02c05d681691e547c"
+_SHA256_SVRC = "d6886fd38ef3064c0d09a3ab330aba75dc24eee46ed4231f6ad5eb3e9cd06006"
+_SHA256_TATA = "8bba22c7b3b6054021a0f7091f4f53ca26c99a60c573d3e653aed465d3c18443"
+_SHA256_SVRD = "6f722a50462430ff404d38597a1e8d7b1f823debf40dbdf634b1baeb2f5dc01a"
+_SHA256_GSE314877_TAR = "e48cef3aab37aa272632866e4c32c1a511740d60091fd58279f47d0448f195dd"
 
 
 MODELS: dict[str, ModelSpec] = {
@@ -70,6 +78,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2020,
         pmcid=_PMC_2020,
         description="Human Downstream core Promoter Region (+17 to +35) biochemical SVR model (SVRb / SVRh).",
+        sha256=_SHA256_SVRB,
     ),
     "human_dpr_svrc": ModelSpec(
         name="human_dpr_svrc",
@@ -90,6 +99,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2020,
         pmcid=_PMC_2020,
         description="Human Downstream core Promoter Region (+17 to +35) HeLa cell-based SVR model (SVRc).",
+        sha256=_SHA256_SVRC,
     ),
     "human_tata": ModelSpec(
         name="human_tata",
@@ -110,6 +120,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2020,
         pmcid=_PMC_2020,
         description="Human TATA box (-32 to -21) biochemical SVR model (SVRtata).",
+        sha256=_SHA256_TATA,
     ),
     "drosophila_dpr": ModelSpec(
         name="drosophila_dpr",
@@ -130,6 +141,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2023,
         pmcid=_PMC_2023,
         description="Drosophila melanogaster DPR (+17 to +35) biochemical SVR model (SVRd).",
+        sha256=_SHA256_SVRD,
     ),
     "human_inr10_dpr_svrb": ModelSpec(
         name="human_inr10_dpr_svrb",
@@ -150,6 +162,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr10 (-4 to +6) biochemical SVR model in DPR-driven context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
     "human_inr10_tata_svrb": ModelSpec(
         name="human_inr10_tata_svrb",
@@ -170,6 +183,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr10 (-4 to +6) biochemical SVR model in TATA-driven context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
     "human_inr14_dpr_svrb": ModelSpec(
         name="human_inr14_dpr_svrb",
@@ -190,6 +204,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr14 (-5 to +9, Inr+TCT) biochemical SVR model in DPR-driven context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
     "human_inr14_dpr_svrc": ModelSpec(
         name="human_inr14_dpr_svrc",
@@ -210,6 +225,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr14 (-5 to +9, Inr+TCT) HeLa cell-based SVR model in DPR-driven context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
     "human_inr14_tata_svrb": ModelSpec(
         name="human_inr14_tata_svrb",
@@ -230,6 +246,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr14 (-5 to +9, Inr+TCT) biochemical SVR model in TATA-driven context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
     "human_inr14_tata_svrc": ModelSpec(
         name="human_inr14_tata_svrc",
@@ -250,6 +267,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr14 (-5 to +9, Inr+TCT) HeLa cell-based SVR model in TATA-driven context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
     "human_inr14_only_svrb": ModelSpec(
         name="human_inr14_only_svrb",
@@ -270,6 +288,7 @@ MODELS: dict[str, ModelSpec] = {
         doi=_DOI_2026,
         pmcid=_PMC_2026,
         description="Human Inr14 (-5 to +9) biochemical SVR model in Inr-only (TATA-less, DPR-less) context.",
+        sha256=_SHA256_GSE314877_TAR,
     ),
 }
 

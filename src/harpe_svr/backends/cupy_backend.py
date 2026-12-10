@@ -1,17 +1,28 @@
-"""GPU CuPy RawKernel inference backend using tiled shared-memory __popcll + exp LUT."""
+"""GPU CuPy RawKernel inference & Gram-matrix backend using shared-memory POPCNT + exp LUT."""
 
 from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
 
 import numpy as np
 
 from harpe_svr.encoding import build_exp_lut, pack_2bit, pack_nonzero_mask
 from harpe_svr.registry import EncodingType
 
+if "CUPY_CACHE_DIR" not in os.environ:
+    _default_cupy_dir = Path.home() / ".cupy"
+    if not (_default_cupy_dir.exists() and os.access(_default_cupy_dir, os.W_OK)) and not os.access(
+        Path.home(), os.W_OK
+    ):
+        os.environ["CUPY_CACHE_DIR"] = str(Path(tempfile.gettempdir()) / "cupy_cache")
+
 try:
     import cupy as cp
 
     _HAS_CUPY = True
-except ImportError:  # pragma: no cover
+except Exception:  # noqa: BLE001  # pragma: no cover
     cp = None
     _HAS_CUPY = False
 
@@ -27,12 +38,33 @@ def cupy_available() -> bool:
 
 
 _TILE_SIZE = 256
+_GRAM_TILE = 16
 
-# Always accumulate in double (float64) inside CUDA kernels to prevent catastrophic
-# cancellation on large-C HARPE models (where sum(|dual_coef|) can exceed 1e7).
+# float64 kernels provide bit-exact equivalence with LIBSVM/e1071/sklearn.
+# Double-float (hi, lo) FP32 kernels (used when dtype=float32) run purely on
+# FP32 pipelines (crucial on consumer GeForce GPUs with 1/64-rate FP64) while
+# preserving ~48-bit mantissa accuracy (~1e-7 even when sum(|dual_coef|) > 1e7).
 _CUDA_SOURCE = r"""
 #define TILE_SIZE 256
+#define GRAM_TILE 16
 #define MASK_EVEN 0x5555555555555555ULL
+#define MASK_EVEN32 0x55555555U
+
+__device__ __forceinline__ void df_fma_acc(
+    float &acc_hi, float &acc_lo,
+    float c_hi, float c_lo,
+    float w_hi, float w_lo
+) {
+    float p_hi = c_hi * w_hi;
+    float p_lo = fmaf(c_hi, w_hi, -p_hi) + fmaf(c_hi, w_lo, c_lo * w_hi);
+    float s = acc_hi + p_hi;
+    float bb = s - acc_hi;
+    float e = (acc_hi - (s - bb)) + (p_hi - bb);
+    acc_lo += e + p_lo;
+    float s2 = s + acc_lo;
+    acc_lo = acc_lo - (s2 - s);
+    acc_hi = s2;
+}
 
 extern "C" __global__ void harpe_onehot_f64(
     const unsigned long long* __restrict__ q_packed,
@@ -88,7 +120,6 @@ extern "C" __global__ void harpe_rtreatment_f64(
     const unsigned long long* __restrict__ q_packed,
     const unsigned long long* __restrict__ q_nz,
     const unsigned long long* __restrict__ sv_packed,
-    const unsigned long long* __restrict__ sv_nz,
     const double* __restrict__ dual_coef,
     const double* __restrict__ exp_lut,
     const int n_q,
@@ -98,7 +129,6 @@ extern "C" __global__ void harpe_rtreatment_f64(
     double* __restrict__ out
 ) {
     __shared__ unsigned long long s_sv[TILE_SIZE];
-    __shared__ unsigned long long s_sv_nz[TILE_SIZE];
     __shared__ double s_coef[TILE_SIZE];
     __shared__ double s_lut[65];
 
@@ -116,7 +146,6 @@ extern "C" __global__ void harpe_rtreatment_f64(
         int idx = tile + threadIdx.x;
         if (idx < n_sv) {
             s_sv[threadIdx.x] = sv_packed[idx];
-            s_sv_nz[threadIdx.x] = sv_nz[idx];
             s_coef[threadIdx.x] = dual_coef[idx];
         }
         __syncthreads();
@@ -125,9 +154,11 @@ extern "C" __global__ void harpe_rtreatment_f64(
             int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
             #pragma unroll 4
             for (int k = 0; k < limit; ++k) {
-                unsigned long long diff = q ^ s_sv[k];
+                unsigned long long sv = s_sv[k];
+                unsigned long long sn = ((sv | (sv >> 1)) & MASK_EVEN) | 1ULL;
+                unsigned long long diff = q ^ sv;
                 unsigned long long mm = (diff | (diff >> 1)) & MASK_EVEN;
-                int d2 = __popcll(mm) + __popcll(mm & qn & s_sv_nz[k]);
+                int d2 = __popcll(mm | ((mm & qn & sn) << 1));
                 acc += s_coef[k] * s_lut[d2];
             }
         }
@@ -136,6 +167,285 @@ extern "C" __global__ void harpe_rtreatment_f64(
 
     if (j < n_q) {
         out[j] = acc;
+    }
+}
+
+extern "C" __global__ void harpe_onehot_df32_u32_q4(
+    const unsigned int* __restrict__ q_packed,
+    const unsigned int* __restrict__ sv_packed,
+    const float* __restrict__ coef_hi,
+    const float* __restrict__ coef_lo,
+    const float* __restrict__ lut_hi,
+    const float* __restrict__ lut_lo,
+    const int n_q,
+    const int n_sv,
+    const int lut_len,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ unsigned int s_sv[TILE_SIZE];
+    __shared__ float s_chi[TILE_SIZE];
+    __shared__ float s_clo[TILE_SIZE];
+    __shared__ float s_lhi[33];
+    __shared__ float s_llo[33];
+
+    if (threadIdx.x < lut_len) {
+        s_lhi[threadIdx.x] = lut_hi[threadIdx.x];
+        s_llo[threadIdx.x] = lut_lo[threadIdx.x];
+    }
+    __syncthreads();
+
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    unsigned int q0 = (base     < n_q) ? q_packed[base]     : 0U;
+    unsigned int q1 = (base + 1 < n_q) ? q_packed[base + 1] : 0U;
+    unsigned int q2 = (base + 2 < n_q) ? q_packed[base + 2] : 0U;
+    unsigned int q3 = (base + 3 < n_q) ? q_packed[base + 3] : 0U;
+
+    float a0h = (float)intercept, a0l = (float)(intercept - (double)a0h);
+    float a1h = a0h, a1l = a0l, a2h = a0h, a2l = a0l, a3h = a0h, a3l = a0l;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) {
+            s_sv[threadIdx.x] = sv_packed[idx];
+            s_chi[threadIdx.x] = coef_hi[idx];
+            s_clo[threadIdx.x] = coef_lo[idx];
+        }
+        __syncthreads();
+
+        if (base < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            #pragma unroll 4
+            for (int k = 0; k < limit; ++k) {
+                unsigned int sv = s_sv[k];
+                float chi = s_chi[k], clo = s_clo[k];
+                unsigned int d0 = q0 ^ sv;
+                int h0 = __popc((d0 | (d0 >> 1)) & MASK_EVEN32);
+                df_fma_acc(a0h, a0l, chi, clo, s_lhi[h0], s_llo[h0]);
+
+                unsigned int d1 = q1 ^ sv;
+                int h1 = __popc((d1 | (d1 >> 1)) & MASK_EVEN32);
+                df_fma_acc(a1h, a1l, chi, clo, s_lhi[h1], s_llo[h1]);
+
+                unsigned int d2 = q2 ^ sv;
+                int h2 = __popc((d2 | (d2 >> 1)) & MASK_EVEN32);
+                df_fma_acc(a2h, a2l, chi, clo, s_lhi[h2], s_llo[h2]);
+
+                unsigned int d3 = q3 ^ sv;
+                int h3 = __popc((d3 | (d3 >> 1)) & MASK_EVEN32);
+                df_fma_acc(a3h, a3l, chi, clo, s_lhi[h3], s_llo[h3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (base     < n_q) out[base]     = (double)a0h + (double)a0l;
+    if (base + 1 < n_q) out[base + 1] = (double)a1h + (double)a1l;
+    if (base + 2 < n_q) out[base + 2] = (double)a2h + (double)a2l;
+    if (base + 3 < n_q) out[base + 3] = (double)a3h + (double)a3l;
+}
+
+extern "C" __global__ void harpe_onehot_df32_q2(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ sv_packed,
+    const float* __restrict__ coef_hi,
+    const float* __restrict__ coef_lo,
+    const float* __restrict__ lut_hi,
+    const float* __restrict__ lut_lo,
+    const int n_q,
+    const int n_sv,
+    const int lut_len,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_sv[TILE_SIZE];
+    __shared__ float s_chi[TILE_SIZE];
+    __shared__ float s_clo[TILE_SIZE];
+    __shared__ float s_lhi[65];
+    __shared__ float s_llo[65];
+
+    if (threadIdx.x < lut_len) {
+        s_lhi[threadIdx.x] = lut_hi[threadIdx.x];
+        s_llo[threadIdx.x] = lut_lo[threadIdx.x];
+    }
+    __syncthreads();
+
+    int j0 = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    int j1 = j0 + 1;
+    unsigned long long q0 = (j0 < n_q) ? q_packed[j0] : 0ULL;
+    unsigned long long q1 = (j1 < n_q) ? q_packed[j1] : 0ULL;
+
+    float a0h = (float)intercept, a0l = (float)(intercept - (double)a0h);
+    float a1h = a0h, a1l = a0l;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) {
+            s_sv[threadIdx.x] = sv_packed[idx];
+            s_chi[threadIdx.x] = coef_hi[idx];
+            s_clo[threadIdx.x] = coef_lo[idx];
+        }
+        __syncthreads();
+
+        if (j0 < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            #pragma unroll 4
+            for (int k = 0; k < limit; ++k) {
+                unsigned long long sv = s_sv[k];
+                float chi = s_chi[k], clo = s_clo[k];
+                unsigned long long d0 = q0 ^ sv;
+                int h0 = __popcll((d0 | (d0 >> 1)) & MASK_EVEN);
+                df_fma_acc(a0h, a0l, chi, clo, s_lhi[h0], s_llo[h0]);
+
+                unsigned long long d1 = q1 ^ sv;
+                int h1 = __popcll((d1 | (d1 >> 1)) & MASK_EVEN);
+                df_fma_acc(a1h, a1l, chi, clo, s_lhi[h1], s_llo[h1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j0 < n_q) out[j0] = (double)a0h + (double)a0l;
+    if (j1 < n_q) out[j1] = (double)a1h + (double)a1l;
+}
+
+extern "C" __global__ void harpe_rtreatment_df32_q2(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ q_nz,
+    const unsigned long long* __restrict__ sv_packed,
+    const float* __restrict__ coef_hi,
+    const float* __restrict__ coef_lo,
+    const float* __restrict__ lut_hi,
+    const float* __restrict__ lut_lo,
+    const int n_q,
+    const int n_sv,
+    const int lut_len,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_sv[TILE_SIZE];
+    __shared__ float s_chi[TILE_SIZE];
+    __shared__ float s_clo[TILE_SIZE];
+    __shared__ float s_lhi[65];
+    __shared__ float s_llo[65];
+
+    if (threadIdx.x < lut_len) {
+        s_lhi[threadIdx.x] = lut_hi[threadIdx.x];
+        s_llo[threadIdx.x] = lut_lo[threadIdx.x];
+    }
+    __syncthreads();
+
+    int j0 = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    int j1 = j0 + 1;
+    unsigned long long q0 = (j0 < n_q) ? q_packed[j0] : 0ULL;
+    unsigned long long n0 = (j0 < n_q) ? q_nz[j0] : 0ULL;
+    unsigned long long q1 = (j1 < n_q) ? q_packed[j1] : 0ULL;
+    unsigned long long n1 = (j1 < n_q) ? q_nz[j1] : 0ULL;
+
+    float a0h = (float)intercept, a0l = (float)(intercept - (double)a0h);
+    float a1h = a0h, a1l = a0l;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) {
+            s_sv[threadIdx.x] = sv_packed[idx];
+            s_chi[threadIdx.x] = coef_hi[idx];
+            s_clo[threadIdx.x] = coef_lo[idx];
+        }
+        __syncthreads();
+
+        if (j0 < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            #pragma unroll 4
+            for (int k = 0; k < limit; ++k) {
+                unsigned long long sv = s_sv[k];
+                unsigned long long sn = ((sv | (sv >> 1)) & MASK_EVEN) | 1ULL;
+                float chi = s_chi[k], clo = s_clo[k];
+
+                unsigned long long d0 = q0 ^ sv;
+                unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                int i0 = __popcll(m0 | ((m0 & n0 & sn) << 1));
+                df_fma_acc(a0h, a0l, chi, clo, s_lhi[i0], s_llo[i0]);
+
+                unsigned long long d1 = q1 ^ sv;
+                unsigned long long m1 = (d1 | (d1 >> 1)) & MASK_EVEN;
+                int i1 = __popcll(m1 | ((m1 & n1 & sn) << 1));
+                df_fma_acc(a1h, a1l, chi, clo, s_lhi[i1], s_llo[i1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j0 < n_q) out[j0] = (double)a0h + (double)a0l;
+    if (j1 < n_q) out[j1] = (double)a1h + (double)a1l;
+}
+
+extern "C" __global__ void harpe_gram_onehot_f64(
+    const unsigned long long* __restrict__ a_packed,
+    const unsigned long long* __restrict__ b_packed,
+    const double* __restrict__ exp_lut_h,
+    const int n_a,
+    const int n_b,
+    const int lut_len,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_a[GRAM_TILE];
+    __shared__ unsigned long long s_b[GRAM_TILE];
+    __shared__ double s_lut[65];
+
+    int tid = threadIdx.y * GRAM_TILE + threadIdx.x;
+    if (tid < lut_len) s_lut[tid] = exp_lut_h[tid];
+
+    int row = blockIdx.y * GRAM_TILE + threadIdx.y;
+    int col = blockIdx.x * GRAM_TILE + threadIdx.x;
+    if (threadIdx.x == 0 && row < n_a) s_a[threadIdx.y] = a_packed[row];
+    if (threadIdx.y == 0 && col < n_b) s_b[threadIdx.x] = b_packed[col];
+    __syncthreads();
+
+    if (row < n_a && col < n_b) {
+        unsigned long long diff = s_a[threadIdx.y] ^ s_b[threadIdx.x];
+        int h = __popcll((diff | (diff >> 1)) & MASK_EVEN);
+        out[(size_t)row * (size_t)n_b + (size_t)col] = s_lut[h];
+    }
+}
+
+extern "C" __global__ void harpe_gram_rtreatment_f64(
+    const unsigned long long* __restrict__ a_packed,
+    const unsigned long long* __restrict__ a_nz,
+    const unsigned long long* __restrict__ b_packed,
+    const unsigned long long* __restrict__ b_nz,
+    const double* __restrict__ exp_lut,
+    const int n_a,
+    const int n_b,
+    const int lut_len,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_a[GRAM_TILE];
+    __shared__ unsigned long long s_an[GRAM_TILE];
+    __shared__ unsigned long long s_b[GRAM_TILE];
+    __shared__ unsigned long long s_bn[GRAM_TILE];
+    __shared__ double s_lut[65];
+
+    int tid = threadIdx.y * GRAM_TILE + threadIdx.x;
+    if (tid < lut_len) s_lut[tid] = exp_lut[tid];
+
+    int row = blockIdx.y * GRAM_TILE + threadIdx.y;
+    int col = blockIdx.x * GRAM_TILE + threadIdx.x;
+    if (threadIdx.x == 0 && row < n_a) {
+        s_a[threadIdx.y] = a_packed[row];
+        s_an[threadIdx.y] = a_nz[row];
+    }
+    if (threadIdx.y == 0 && col < n_b) {
+        s_b[threadIdx.x] = b_packed[col];
+        s_bn[threadIdx.x] = b_nz[col];
+    }
+    __syncthreads();
+
+    if (row < n_a && col < n_b) {
+        unsigned long long diff = s_a[threadIdx.y] ^ s_b[threadIdx.x];
+        unsigned long long mm = (diff | (diff >> 1)) & MASK_EVEN;
+        int d2 = __popcll(mm | ((mm & s_an[threadIdx.y] & s_bn[threadIdx.x]) << 1));
+        out[(size_t)row * (size_t)n_b + (size_t)col] = s_lut[d2];
     }
 }
 """
@@ -147,6 +457,75 @@ def _get_kernel(name: str):
     if name not in _COMPILED_KERNELS:
         _COMPILED_KERNELS[name] = cp.RawKernel(_CUDA_SOURCE, name)
     return _COMPILED_KERNELS[name]
+
+
+def _split_double_float(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    f64 = np.asarray(arr, dtype=np.float64)
+    hi = f64.astype(np.float32)
+    lo = (f64 - hi.astype(np.float64)).astype(np.float32)
+    return hi, lo
+
+
+def rbf_gram_cupy(
+    d_a_packed,
+    d_b_packed,
+    seq_len: int,
+    gamma: float,
+    encoding: EncodingType,
+    *,
+    d_a_nz=None,
+    d_b_nz=None,
+    d_lut=None,
+):
+    """Compute an exact RBF kernel matrix ``float64[n_a, n_b]`` on GPU from 2-bit packed uint64."""
+    if not _HAS_CUPY:  # pragma: no cover
+        raise ImportError("CuPy is required for rbf_gram_cupy.")
+    n_a = int(d_a_packed.shape[0])
+    n_b = int(d_b_packed.shape[0])
+    out = cp.empty((n_a, n_b), dtype=cp.float64)
+    grid = ((n_b + _GRAM_TILE - 1) // _GRAM_TILE, (n_a + _GRAM_TILE - 1) // _GRAM_TILE)
+    block = (_GRAM_TILE, _GRAM_TILE)
+
+    if encoding == "onehot":
+        if d_lut is None:
+            lut = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
+            d_lut = cp.asarray(lut, dtype=cp.float64)
+        kernel = _get_kernel("harpe_gram_onehot_f64")
+        kernel(
+            grid,
+            block,
+            (d_a_packed, d_b_packed, d_lut, np.int32(n_a), np.int32(n_b), np.int32(d_lut.shape[0]), out),
+        )
+        return out
+
+    if encoding == "r_treatment":
+        mask_even = cp.uint64(0x5555555555555555)
+        one = cp.uint64(1)
+        if d_a_nz is None:
+            d_a_nz = ((d_a_packed | (d_a_packed >> one)) & mask_even) | one
+        if d_b_nz is None:
+            d_b_nz = ((d_b_packed | (d_b_packed >> one)) & mask_even) | one
+        if d_lut is None:
+            d_lut = cp.asarray(build_exp_lut(gamma, seq_len, dtype=np.float64), dtype=cp.float64)
+        kernel = _get_kernel("harpe_gram_rtreatment_f64")
+        kernel(
+            grid,
+            block,
+            (
+                d_a_packed,
+                d_a_nz,
+                d_b_packed,
+                d_b_nz,
+                d_lut,
+                np.int32(n_a),
+                np.int32(n_b),
+                np.int32(d_lut.shape[0]),
+                out,
+            ),
+        )
+        return out
+
+    raise ValueError(f"Unsupported encoding: {encoding!r}")
 
 
 def predict_cupy(
@@ -161,13 +540,18 @@ def predict_cupy(
     dtype: np.dtype | type = np.float64,
     sv_packed: np.ndarray | None = None,
     sv_nz: np.ndarray | None = None,
+    q_packed: np.ndarray | None = None,
     gpu_cache: dict | None = None,
     batch_size: int = 262144,
 ) -> np.ndarray:
     """Evaluate exact RBF SVR scores on an NVIDIA GPU using CuPy RawKernels.
 
-    Accumulates internally in ``float64`` for numerical stability on large-C HARPE
-    models and casts final predictions to ``dtype``.
+    - ``dtype=float64``: accumulates in native ``double`` for bit-exact equivalence
+      with LIBSVM/e1071/sklearn.
+    - ``dtype=float32``: accumulates with double-float ``(hi, lo)`` FP32 error-free
+      transformations (~48-bit mantissa precision), achieving higher throughput on
+      consumer GPUs while preventing catastrophic cancellation even on ``C=100``
+      models where ``sum(|dual_coef|) > 1e7``.
     """
     if not _HAS_CUPY:  # pragma: no cover
         raise ImportError(
@@ -181,84 +565,165 @@ def predict_cupy(
     if seq_len > 32:
         raise ValueError(f"CuPy bit-packed kernel supports seq_len <= 32, got {seq_len}.")
 
+    _ = sv_nz  # Derived on-the-fly in registers inside CUDA kernel
     if sv_packed is None:
         sv_packed = pack_2bit(sv_codes)
 
-    cache_key = (encoding, "f64")
+    use_df32 = out_dtype == np.float32
+    use_u32 = use_df32 and encoding == "onehot" and seq_len <= 16
+    mode_tag = "df32_u32" if use_u32 else ("df32" if use_df32 else "f64")
+    dev_id = int(cp.cuda.Device().id)
+    cache_key = (dev_id, encoding, mode_tag)
+
     if gpu_cache is not None and cache_key in gpu_cache:
-        d_sv, d_sv_nz, d_coef, d_lut = gpu_cache[cache_key]
+        cached = gpu_cache[cache_key]
     else:
-        d_sv = cp.asarray(sv_packed, dtype=cp.uint64)
-        d_coef = cp.asarray(dual_coef, dtype=cp.float64)
         if encoding == "onehot":
-            d_sv_nz = None
-            lut = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
-            d_lut = cp.asarray(lut, dtype=cp.float64)
+            lut64 = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
         elif encoding == "r_treatment":
-            if sv_nz is None:
-                sv_nz = pack_nonzero_mask(sv_packed, "r_treatment")
-            d_sv_nz = cp.asarray(sv_nz, dtype=cp.uint64)
-            d_lut = cp.asarray(build_exp_lut(gamma, seq_len, dtype=np.float64), dtype=cp.float64)
+            lut64 = build_exp_lut(gamma, seq_len, dtype=np.float64)
         else:
             raise ValueError(f"Unsupported encoding: {encoding!r}")
-        if gpu_cache is not None:
-            gpu_cache[cache_key] = (d_sv, d_sv_nz, d_coef, d_lut)
 
-    n_sv = int(d_sv.shape[0])
-    lut_len = int(d_lut.shape[0])
-    q_packed_host = pack_2bit(query_codes)
+        if use_df32:
+            d_sv = cp.asarray(sv_packed.astype(np.uint32) if use_u32 else sv_packed)
+            c_hi, c_lo = _split_double_float(dual_coef)
+            l_hi, l_lo = _split_double_float(lut64)
+            cached = (
+                d_sv,
+                cp.asarray(c_hi, dtype=cp.float32),
+                cp.asarray(c_lo, dtype=cp.float32),
+                cp.asarray(l_hi, dtype=cp.float32),
+                cp.asarray(l_lo, dtype=cp.float32),
+            )
+        else:
+            cached = (
+                cp.asarray(sv_packed, dtype=cp.uint64),
+                cp.asarray(dual_coef, dtype=cp.float64),
+                cp.asarray(lut64, dtype=cp.float64),
+            )
+        if gpu_cache is not None:
+            gpu_cache[cache_key] = cached
+
+    n_sv = int(sv_packed.shape[0])
+    lut_len = int(cached[-1].shape[0])
+    q_packed_host = pack_2bit(query_codes) if q_packed is None else q_packed
     q_nz_host = (
         pack_nonzero_mask(q_packed_host, "r_treatment") if encoding == "r_treatment" else None
     )
 
     preds = np.empty(n_queries, dtype=np.float64)
-    kernel = _get_kernel(f"harpe_{encoding}_f64")
     scalar_intercept = np.float64(intercept)
 
-    for start in range(0, n_queries, batch_size):
-        end = min(start + batch_size, n_queries)
-        b_n = end - start
-        d_q = cp.asarray(q_packed_host[start:end], dtype=cp.uint64)
-        d_out = cp.empty(b_n, dtype=cp.float64)
-        grid = ((b_n + _TILE_SIZE - 1) // _TILE_SIZE,)
-        block = (_TILE_SIZE,)
-
-        if encoding == "onehot":
-            kernel(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(b_n),
-                    np.int32(n_sv),
-                    np.int32(lut_len),
-                    scalar_intercept,
-                    d_out,
-                ),
-            )
+    if use_df32:
+        d_sv, d_chi, d_clo, d_lhi, d_llo = cached
+        if use_u32:
+            kernel = _get_kernel("harpe_onehot_df32_u32_q4")
+            q_per_thread = 4
+        elif encoding == "onehot":
+            kernel = _get_kernel("harpe_onehot_df32_q2")
+            q_per_thread = 2
         else:
-            d_q_nz = cp.asarray(q_nz_host[start:end], dtype=cp.uint64)
-            kernel(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_q_nz,
-                    d_sv,
-                    d_sv_nz,
-                    d_coef,
-                    d_lut,
-                    np.int32(b_n),
-                    np.int32(n_sv),
-                    np.int32(lut_len),
-                    scalar_intercept,
-                    d_out,
-                ),
-            )
-        preds[start:end] = cp.asnumpy(d_out)
+            kernel = _get_kernel("harpe_rtreatment_df32_q2")
+            q_per_thread = 2
+
+        for start in range(0, n_queries, batch_size):
+            end = min(start + batch_size, n_queries)
+            b_n = end - start
+            q_slice = q_packed_host[start:end]
+            d_q = cp.asarray(q_slice.astype(np.uint32) if use_u32 else q_slice)
+            d_out = cp.empty(b_n, dtype=cp.float64)
+            n_threads = (b_n + q_per_thread - 1) // q_per_thread
+            grid = ((n_threads + _TILE_SIZE - 1) // _TILE_SIZE,)
+            block = (_TILE_SIZE,)
+
+            if encoding == "onehot":
+                kernel(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_chi,
+                        d_clo,
+                        d_lhi,
+                        d_llo,
+                        np.int32(b_n),
+                        np.int32(n_sv),
+                        np.int32(lut_len),
+                        scalar_intercept,
+                        d_out,
+                    ),
+                )
+            else:
+                d_q_nz = cp.asarray(q_nz_host[start:end], dtype=cp.uint64)
+                kernel(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_q_nz,
+                        d_sv,
+                        d_chi,
+                        d_clo,
+                        d_lhi,
+                        d_llo,
+                        np.int32(b_n),
+                        np.int32(n_sv),
+                        np.int32(lut_len),
+                        scalar_intercept,
+                        d_out,
+                    ),
+                )
+            preds[start:end] = cp.asnumpy(d_out)
+    else:
+        d_sv, d_coef, d_lut = cached
+        kernel_name = "harpe_onehot_f64" if encoding == "onehot" else "harpe_rtreatment_f64"
+        kernel = _get_kernel(kernel_name)
+
+        for start in range(0, n_queries, batch_size):
+            end = min(start + batch_size, n_queries)
+            b_n = end - start
+            d_q = cp.asarray(q_packed_host[start:end], dtype=cp.uint64)
+            d_out = cp.empty(b_n, dtype=cp.float64)
+            grid = ((b_n + _TILE_SIZE - 1) // _TILE_SIZE,)
+            block = (_TILE_SIZE,)
+
+            if encoding == "onehot":
+                kernel(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(b_n),
+                        np.int32(n_sv),
+                        np.int32(lut_len),
+                        scalar_intercept,
+                        d_out,
+                    ),
+                )
+            else:
+                d_q_nz = cp.asarray(q_nz_host[start:end], dtype=cp.uint64)
+                kernel(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_q_nz,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(b_n),
+                        np.int32(n_sv),
+                        np.int32(lut_len),
+                        scalar_intercept,
+                        d_out,
+                    ),
+                )
+            preds[start:end] = cp.asnumpy(d_out)
 
     if y_scale != 1.0 or y_center != 0.0:
         preds = preds * float(y_scale) + float(y_center)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
+from numba import njit as _njit
 
 from harpe_svr.registry import EncodingType
 
@@ -20,10 +21,90 @@ _ASCII_TO_INT[ord("T")] = 3
 _ASCII_TO_INT[ord("t")] = 3
 
 _INT_TO_CHAR = np.array(list("ACGT"), dtype="U1")
-_RC_TABLE = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+_RC_TABLE = str.maketrans(
+    "ACGTRYKMSWBDHVNacgtrykmswbdhvn",
+    "TGCAYRMKSWVHDBNtgcayrmkswvhdbn",
+)
 
 # Even-bit mask (bits 0, 2, 4, ..., 62) for 2-bit-packed uint64 sequences
 MASK_EVEN_U64 = np.uint64(0x5555555555555555)
+
+
+@_njit(cache=True)
+def _pack_2bit_numba(codes: np.ndarray) -> np.ndarray:
+    n, length = codes.shape
+    out = np.empty(n, dtype=np.uint64)
+    three = np.uint64(3)
+    for i in range(n):
+        acc = np.uint64(0)
+        for p in range(length):
+            acc |= (np.uint64(codes[i, p]) & three) << np.uint64(2 * p)
+        out[i] = acc
+    return out
+
+
+@_njit(cache=True)
+def _rolling_pack_2bit_numba(
+    mapped: np.ndarray, window: int, stride: int, compute_rev: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = mapped.shape[0]
+    n_win = (n - window) // stride + 1
+    fwd_out = np.empty(n_win, dtype=np.uint64)
+    rev_out = np.empty(n_win if compute_rev else 0, dtype=np.uint64)
+    valid_out = np.empty(n_win, dtype=np.bool_)
+
+    mask = (
+        np.uint64(0xFFFFFFFFFFFFFFFF)
+        if window == 32
+        else (np.uint64(1) << np.uint64(2 * window)) - np.uint64(1)
+    )
+    shift_top = np.uint64(2 * (window - 1))
+    two = np.uint64(2)
+    three = np.uint64(3)
+
+    fwd = np.uint64(0)
+    rev = np.uint64(0)
+    bad = 0
+    for p in range(window):
+        v = mapped[p]
+        if v >= 4:
+            bad += 1
+            b = np.uint64(0)
+        else:
+            b = np.uint64(v)
+        fwd |= b << np.uint64(2 * p)
+        if compute_rev:
+            rev = ((rev << two) | (three - b)) & mask
+
+    fwd_out[0] = fwd
+    if compute_rev:
+        rev_out[0] = rev
+    valid_out[0] = bad == 0
+
+    out_idx = 1
+    next_emit = stride
+    for start in range(1, n - window + 1):
+        old_v = mapped[start - 1]
+        if old_v >= 4:
+            bad -= 1
+        new_v = mapped[start + window - 1]
+        if new_v >= 4:
+            bad += 1
+            b = np.uint64(0)
+        else:
+            b = np.uint64(new_v)
+        fwd = (fwd >> two) | (b << shift_top)
+        if compute_rev:
+            rev = ((rev << two) | (three - b)) & mask
+        if start == next_emit:
+            fwd_out[out_idx] = fwd
+            if compute_rev:
+                rev_out[out_idx] = rev
+            valid_out[out_idx] = bad == 0
+            out_idx += 1
+            next_emit += stride
+
+    return fwd_out, rev_out, valid_out
 
 
 def reverse_complement(seq: str) -> str:
@@ -68,6 +149,17 @@ def extract_tss_window(seq: str, tss_start: int, tss_end: int, tss_offset: int) 
     return seq[start:stop]
 
 
+def reverse_complement_uint8(codes: np.ndarray) -> np.ndarray:
+    """Return the reverse complement of a ``uint8[N, L]`` nucleotide-code array.
+
+    Valid bases ``A=0, C=1, G=2, T=3`` map via ``3 - code``; ambiguous codes
+    (``>= 4``, e.g. ``255``) are preserved as ``255``.
+    """
+    rev = codes[:, ::-1]
+    rc = np.where(rev < 4, np.uint8(3) - rev, np.uint8(255))
+    return np.ascontiguousarray(rc, dtype=np.uint8)
+
+
 def encode_uint8(
     sequences: Sequence[str] | np.ndarray,
     expected_length: int | None = None,
@@ -85,35 +177,70 @@ def encode_uint8(
     valid_mask : np.ndarray
         ``bool`` array of shape ``(N,)`` indicating rows containing only ``A/C/G/T``.
     """
-    if isinstance(sequences, np.ndarray) and sequences.dtype == np.uint8 and sequences.ndim == 2:
-        codes = np.ascontiguousarray(sequences)
-        if expected_length is not None and codes.shape[1] != expected_length:
-            raise ValueError(
-                f"Expected sequence length {expected_length}, got {codes.shape[1]}."
-            )
-        valid_mask = np.all(codes < 4, axis=1)
-        if not allow_ambiguous and not np.all(valid_mask):
-            bad_idx = int(np.argmax(~valid_mask))
-            raise ValueError(f"Invalid nucleotide code at sequence index {bad_idx}.")
-        return codes, valid_mask
+    if isinstance(sequences, (str, bytes)):
+        raise TypeError(
+            "Expected a sequence of DNA strings (e.g. ['ACGT']), got a single str/bytes."
+        )
 
-    seq_list = list(sequences)
+    if isinstance(sequences, np.ndarray):
+        if sequences.dtype == np.uint8 and sequences.ndim == 2:
+            codes = np.ascontiguousarray(sequences)
+            if expected_length is not None and codes.shape[1] != expected_length:
+                raise ValueError(
+                    f"Expected sequence length {expected_length}, got {codes.shape[1]}."
+                )
+            valid_mask = np.all(codes < 4, axis=1)
+            if not allow_ambiguous and not np.all(valid_mask):
+                bad_idx = int(np.argmax(~valid_mask))
+                raise ValueError(f"Invalid nucleotide code at sequence index {bad_idx}.")
+            return codes, valid_mask
+        if sequences.dtype.kind == "S" and sequences.ndim == 1:
+            n = sequences.shape[0]
+            length = expected_length if expected_length is not None else sequences.dtype.itemsize
+            if n == 0:
+                return np.empty((0, length), dtype=np.uint8), np.empty((0,), dtype=bool)
+            if sequences.dtype.itemsize != length:
+                seq_list = [s.decode("latin-1") for s in sequences]
+            else:
+                raw_arr = np.ascontiguousarray(sequences).view(np.uint8).reshape(n, length)
+                # Ensure no NUL-padded shorter strings slipped in
+                if not np.any(raw_arr == 0):
+                    codes = _ASCII_TO_INT[raw_arr]
+                    valid_mask = np.all(codes < 4, axis=1)
+                    if not allow_ambiguous and not np.all(valid_mask):
+                        bad_idx = int(np.argmax(~valid_mask))
+                        raise ValueError(
+                            f"Sequence at index {bad_idx} contains non-ACGT characters."
+                        )
+                    return np.ascontiguousarray(codes), valid_mask
+                seq_list = [s.decode("latin-1") for s in sequences]
+        else:
+            seq_list = list(sequences)
+    else:
+        seq_list = list(sequences)
+
     n = len(seq_list)
     if n == 0:
         length = expected_length or 0
         return np.empty((0, length), dtype=np.uint8), np.empty((0,), dtype=bool)
 
     length = expected_length if expected_length is not None else len(seq_list[0])
-    # Fast path: pack ASCII bytes directly
-    raw = bytearray(n * length)
-    for idx, seq in enumerate(seq_list):
-        if len(seq) != length:
-            raise ValueError(
-                f"Sequence at index {idx} has length {len(seq)}, expected {length}."
-            )
-        raw[idx * length : (idx + 1) * length] = seq.encode("ascii")
+    # Fast C-level join + encode when all strings have uniform length
+    if all(len(s) == length for s in seq_list):
+        joined = "".join(seq_list)
+        try:
+            raw_bytes = joined.encode("ascii")
+        except UnicodeEncodeError:
+            raw_bytes = joined.encode("latin-1", errors="replace")
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n, length)
+    else:
+        for idx, seq in enumerate(seq_list):
+            if len(seq) != length:
+                raise ValueError(
+                    f"Sequence at index {idx} has length {len(seq)}, expected {length}."
+                )
+        raise AssertionError("Unreachable")  # pragma: no cover
 
-    arr = np.frombuffer(raw, dtype=np.uint8).reshape(n, length)
     codes = _ASCII_TO_INT[arr]
     valid_mask = np.all(codes < 4, axis=1)
 
@@ -141,10 +268,9 @@ def pack_2bit(codes: np.ndarray) -> np.ndarray:
     n, length = codes.shape
     if length > 32:
         raise ValueError(f"2-bit uint64 packing supports L <= 32, got L={length}.")
-    out = np.zeros(n, dtype=np.uint64)
-    for pos in range(length):
-        out |= (codes[:, pos].astype(np.uint64) & np.uint64(3)) << np.uint64(2 * pos)
-    return out
+    if n == 0:
+        return np.empty((0,), dtype=np.uint64)
+    return _pack_2bit_numba(np.ascontiguousarray(codes, dtype=np.uint8))
 
 
 def pack_nonzero_mask(packed: np.ndarray, encoding: EncodingType) -> np.ndarray:
@@ -258,6 +384,42 @@ def build_pos_dist_table(seq_length: int, encoding: EncodingType) -> np.ndarray:
                     # r_treatment for p >= 1: A (0) is all-zeros, C/G/T have single 1
                     table[p, a, b] = 1 if (a == 0 or b == 0) else 2
     return table
+
+
+def extract_sliding_windows_packed(
+    seq: str,
+    window: int,
+    stride: int = 1,
+    compute_rev: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract strided 2-bit packed ``uint64`` windows directly via an O(N) rolling shift register.
+
+    Avoids materializing a 2D ``uint8[M, window]`` array (saving ``window``× RAM on
+    chromosome-scale scans) and simultaneously produces aligned reverse-complement
+    packed windows when ``compute_rev=True``.
+
+    Returns ``(fwd_packed, rev_packed, valid_mask, positions)``.
+    """
+    n = len(seq)
+    if window <= 0 or stride <= 0:
+        raise ValueError("window and stride must be positive integers.")
+    if window > 32:
+        raise ValueError(f"2-bit packed sliding windows support window <= 32, got {window}.")
+    if n < window:
+        return (
+            np.empty((0,), dtype=np.uint64),
+            np.empty((0,), dtype=np.uint64),
+            np.empty((0,), dtype=bool),
+            np.empty((0,), dtype=np.int64),
+        )
+    try:
+        raw_bytes = seq.encode("ascii")
+    except UnicodeEncodeError:
+        raw_bytes = seq.encode("latin-1", errors="replace")
+    mapped = _ASCII_TO_INT[np.frombuffer(raw_bytes, dtype=np.uint8)]
+    positions = np.arange(0, n - window + 1, stride, dtype=np.int64)
+    fwd, rev, valid = _rolling_pack_2bit_numba(mapped, window, stride, compute_rev)
+    return fwd, rev, valid, positions
 
 
 def extract_sliding_windows(

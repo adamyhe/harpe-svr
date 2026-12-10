@@ -13,10 +13,11 @@ from typing import Any, Literal
 
 import numpy as np
 
-from harpe_svr.backends.cupy_backend import cupy_available
-from harpe_svr.encoding import encode_features, encode_uint8
+from harpe_svr.backends.cupy_backend import cupy_available, rbf_gram_cupy
+from harpe_svr.backends.numba_backend import rbf_gram_numba
+from harpe_svr.encoding import build_exp_lut, encode_features, encode_uint8, pack_2bit
 from harpe_svr.io import from_sklearn_svr
-from harpe_svr.model import HarpeSVR
+from harpe_svr.model import HarpeSVR, TargetTransform
 from harpe_svr.registry import EncodingType
 
 TrainBackend = Literal["auto", "sklearn", "cuml", "nystrom"]
@@ -43,12 +44,15 @@ class TrainResult:
     n_val: int
     train_r2: float
     train_pearson: float
+    train_spearman: float = float("nan")
     val_r2: float | None = None
     val_pearson: float | None = None
+    val_spearman: float | None = None
     params: dict[str, Any] = field(default_factory=dict)
 
 
-def _r2_and_pearson(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, float]:
+def _eval_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, float, float]:
+    """Return ``(R^2, Pearson r, Spearman rho)``."""
     y_t = np.asarray(y_true, dtype=np.float64)
     y_p = np.asarray(y_pred, dtype=np.float64)
     ss_res = float(np.sum((y_t - y_p) ** 2))
@@ -56,9 +60,13 @@ def _r2_and_pearson(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, floa
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0.0 else float("nan")
     if np.std(y_t) == 0.0 or np.std(y_p) == 0.0:
         r = float("nan")
+        rho = float("nan")
     else:
         r = float(np.corrcoef(y_t, y_p)[0, 1])
-    return r2, r
+        from scipy.stats import spearmanr
+
+        rho = float(spearmanr(y_t, y_p).statistic)
+    return r2, r, rho
 
 
 def _select_landmarks(
@@ -68,28 +76,53 @@ def _select_landmarks(
     strategy: Literal["stratified", "random"],
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Select landmark indices (deduplicated) for Nyström RBF Kernel Ridge."""
-    n = codes.shape[0]
-    m = min(n_landmarks, n)
-    if m == n:
-        return np.arange(n, dtype=np.int64)
+    """Select deduplicated landmark indices for Nyström RBF Kernel Ridge."""
+    _, seq_len = codes.shape
+    if seq_len <= 32:
+        _, uniq_idx = np.unique(pack_2bit(codes), return_index=True)
+    else:
+        _, uniq_idx = np.unique(codes, axis=0, return_index=True)
+
+    n_uniq = uniq_idx.shape[0]
+    m = min(n_landmarks, n_uniq)
+    if m == n_uniq:
+        return np.sort(uniq_idx)
 
     if strategy == "random":
-        return np.sort(rng.choice(n, size=m, replace=False))
+        chosen = rng.choice(uniq_idx, size=m, replace=False)
+        return np.sort(chosen)
 
     if strategy == "stratified":
-        # Sample evenly across target quantiles so strong/weak extremes are well covered
-        order = np.argsort(targets)
+        # Sample evenly across target quantiles of unique sequences so extremes are well covered
+        order = uniq_idx[np.argsort(targets[uniq_idx])]
         bins = np.array_split(order, min(20, m))
         per_bin = m // len(bins)
         rem = m % len(bins)
-        chosen = []
+        chosen_parts = []
         for idx, b in enumerate(bins):
             k = min(len(b), per_bin + (1 if idx < rem else 0))
-            chosen.append(rng.choice(b, size=k, replace=False))
-        return np.sort(np.concatenate(chosen))
+            chosen_parts.append(rng.choice(b, size=k, replace=False))
+        return np.sort(np.concatenate(chosen_parts))
 
     raise ValueError(f"Unknown landmark strategy: {strategy!r}")
+
+
+def _solve_spd(lhs: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Solve symmetric positive-definite linear system using Cholesky with adaptive jitter."""
+    from scipy.linalg import LinAlgError, cho_factor, cho_solve
+
+    m = lhs.shape[0]
+    diag = np.arange(m)
+    for jitter in (0.0, 1e-6, 1e-4, 1e-2):
+        try:
+            mat = lhs if jitter == 0.0 else lhs.copy()
+            if jitter > 0.0:
+                mat[diag, diag] += jitter
+            c, lower = cho_factor(mat, overwrite_a=False, check_finite=False)
+            return cho_solve((c, lower), rhs, check_finite=False)
+        except LinAlgError:
+            continue
+    return np.linalg.solve(lhs, rhs)
 
 
 def _fit_nystrom_krr(
@@ -108,10 +141,12 @@ def _fit_nystrom_krr(
     tss_end: int | None,
     name: str,
 ) -> HarpeSVR:
-    """Fit an RBF Nyström Kernel Ridge model in NumPy or CuPy and export to HarpeSVR.
+    """Fit an RBF Nyström Kernel Ridge model with exact unpenalized intercept.
 
-    Solves ``(K_Nm^T K_Nm + alpha * K_mm + jitter * I) w = K_Nm^T (y - y_mean)``,
-    yielding ``y_hat(x) = sum_j w_j exp(-gamma ||x_j - x||^2) + y_mean``.
+    Minimizes ``||K_Nm w + b 1 - y||_2^2 + alpha * w^T K_mm w`` jointly over ``(w, b)``:
+    eliminating ``b = y_mean - k_mean^T w`` gives the exact centered normal equations
+    ``(K_Nm^T K_Nm - N k_mean k_mean^T + alpha K_mm + jitter I) w = K_Nm^T (y - y_mean)``,
+    yielding ``y_hat(x) = sum_j w_j exp(-gamma ||x_j - x||^2) + b``.
     """
     n, seq_len = codes.shape
     lm_idx = _select_landmarks(codes, targets, n_landmarks, landmark_strategy, rng)
@@ -124,61 +159,105 @@ def _fit_nystrom_krr(
     if use_gpu and cupy_available():
         import cupy as cp
 
-        lm_feat = cp.asarray(encode_features(lm_codes, encoding=encoding, dtype=np.float32))
-        lm_norm2 = cp.sum(lm_feat * lm_feat, axis=1)
+        use_packed_gpu = seq_len <= 32
+        if use_packed_gpu:
+            d_lm_p = cp.asarray(pack_2bit(lm_codes), dtype=cp.uint64)
+            all_packed = pack_2bit(codes)
+            if encoding == "onehot":
+                lut_f64 = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
+                d_lm_nz = None
+            else:
+                lut_f64 = build_exp_lut(gamma, seq_len, dtype=np.float64)
+                mask_even = cp.uint64(0x5555555555555555)
+                one = cp.uint64(1)
+                d_lm_nz = ((d_lm_p | (d_lm_p >> one)) & mask_even) | one
+            d_lut = cp.asarray(lut_f64, dtype=cp.float64)
+            k_mm_f64 = cp.asnumpy(
+                rbf_gram_cupy(
+                    d_lm_p, d_lm_p, seq_len, gamma, encoding, d_a_nz=d_lm_nz, d_b_nz=d_lm_nz, d_lut=d_lut
+                )
+            )
+        else:
+            lm_feat = cp.asarray(encode_features(lm_codes, encoding=encoding, dtype=np.float32))
+            lm_norm2 = cp.sum(lm_feat * lm_feat, axis=1)
+            d2_mm = lm_norm2[:, None] + lm_norm2[None, :] - 2.0 * (lm_feat @ lm_feat.T)
+            cp.maximum(d2_mm, 0.0, out=d2_mm)
+            k_mm_f64 = cp.asnumpy(cp.exp(-gamma * d2_mm.astype(cp.float64)))
 
-        # Landmark Gram matrix K_mm in float64 for stable linear solve
-        d2_mm = lm_norm2[:, None] + lm_norm2[None, :] - 2.0 * (lm_feat @ lm_feat.T)
-        cp.maximum(d2_mm, 0.0, out=d2_mm)
-        k_mm = cp.exp(-gamma * d2_mm.astype(cp.float64))
-
-        ata = cp.zeros((m, m), dtype=cp.float64)
-        aty = cp.zeros((m,), dtype=cp.float64)
+        ata_gpu = cp.zeros((m, m), dtype=cp.float64)
+        aty_gpu = cp.zeros((m,), dtype=cp.float64)
+        k_sum_gpu = cp.zeros((m,), dtype=cp.float64)
 
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
-            x_b = cp.asarray(encode_features(codes[start:end], encoding=encoding, dtype=np.float32))
+            if use_packed_gpu:
+                d_x_p = cp.asarray(all_packed[start:end], dtype=cp.uint64)
+                k_b = rbf_gram_cupy(
+                    d_x_p, d_lm_p, seq_len, gamma, encoding, d_b_nz=d_lm_nz, d_lut=d_lut
+                )
+            else:
+                x_b = cp.asarray(encode_features(codes[start:end], encoding=encoding, dtype=np.float32))
+                x_norm2 = cp.sum(x_b * x_b, axis=1)
+                d2 = x_norm2[:, None] + lm_norm2[None, :] - 2.0 * (x_b @ lm_feat.T)
+                cp.maximum(d2, 0.0, out=d2)
+                k_b = cp.exp(-gamma * d2.astype(cp.float64))
+            # Exact float64 normal-equation accumulation prevents loss of positive-definiteness
+            # on ill-conditioned short-motif Gram matrices (e.g. Inr10 with large m).
+            ata_gpu += k_b.T @ k_b
             y_b = cp.asarray(y_centered[start:end], dtype=cp.float64)
-            x_norm2 = cp.sum(x_b * x_b, axis=1)
-            d2 = x_norm2[:, None] + lm_norm2[None, :] - 2.0 * (x_b @ lm_feat.T)
-            cp.maximum(d2, 0.0, out=d2)
-            k_b = cp.exp(-gamma * d2.astype(cp.float64))
-            ata += k_b.T @ k_b
-            aty += k_b.T @ y_b
+            aty_gpu += k_b.T @ y_b
+            k_sum_gpu += cp.sum(k_b, axis=0)
 
-        lhs = ata + float(alpha) * k_mm
-        lhs[cp.arange(m), cp.arange(m)] += 1e-8
-        weights = cp.asnumpy(cp.linalg.solve(lhs, aty))
+        ata = cp.asnumpy(ata_gpu)
+        aty = cp.asnumpy(aty_gpu)
+        k_mean = cp.asnumpy(k_sum_gpu) / float(n)
+        lhs = ata - float(n) * np.outer(k_mean, k_mean) + float(alpha) * k_mm_f64
+        lhs[np.arange(m), np.arange(m)] += 1e-8
+        weights = _solve_spd(lhs, aty)
+        intercept = y_mean - float(np.dot(k_mean, weights))
     else:
-        lm_feat = encode_features(lm_codes, encoding=encoding, dtype=np.float64)
-        lm_norm2 = np.sum(lm_feat * lm_feat, axis=1)
+        from scipy.linalg.blas import dsyrk
 
-        d2_mm = lm_norm2[:, None] + lm_norm2[None, :] - 2.0 * (lm_feat @ lm_feat.T)
-        np.maximum(d2_mm, 0.0, out=d2_mm)
-        k_mm = np.exp(-gamma * d2_mm)
+        lm_packed = pack_2bit(lm_codes) if seq_len <= 32 else None
+        all_packed = pack_2bit(codes) if seq_len <= 32 else None
+        k_mm = rbf_gram_numba(
+            lm_codes, lm_codes, gamma, encoding, a_packed=lm_packed, b_packed=lm_packed
+        )
 
-        ata = np.zeros((m, m), dtype=np.float64)
+        # Fortran-ordered lower-triangle accumulation via BLAS DSYRK (half the flops of DGEMM)
+        ata = np.zeros((m, m), dtype=np.float64, order="F")
         aty = np.zeros((m,), dtype=np.float64)
+        k_sum = np.zeros((m,), dtype=np.float64)
 
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
-            x_b = encode_features(codes[start:end], encoding=encoding, dtype=np.float64)
             y_b = y_centered[start:end]
-            x_norm2 = np.sum(x_b * x_b, axis=1)
-            d2 = x_norm2[:, None] + lm_norm2[None, :] - 2.0 * (x_b @ lm_feat.T)
-            np.maximum(d2, 0.0, out=d2)
-            k_b = np.exp(-gamma * d2)
-            ata += k_b.T @ k_b
+            k_b = rbf_gram_numba(
+                codes[start:end],
+                lm_codes,
+                gamma,
+                encoding,
+                a_packed=all_packed[start:end] if all_packed is not None else None,
+                b_packed=lm_packed,
+            )
+            ata = dsyrk(1.0, k_b.T, beta=1.0, c=ata, lower=1, trans=0, overwrite_c=1)
             aty += k_b.T @ y_b
+            k_sum += np.sum(k_b, axis=0)
 
-        lhs = ata + float(alpha) * k_mm
+        # Mirror lower triangle to upper triangle for full symmetric LHS
+        i_upper = np.triu_indices(m, k=1)
+        ata[i_upper] = ata.T[i_upper]
+
+        k_mean = k_sum / float(n)
+        lhs = ata - float(n) * np.outer(k_mean, k_mean) + float(alpha) * k_mm
         lhs[np.arange(m), np.arange(m)] += 1e-8
-        weights = np.linalg.solve(lhs, aty)
+        weights = _solve_spd(lhs, aty)
+        intercept = y_mean - float(np.dot(k_mean, weights))
 
     return HarpeSVR(
         sv_codes=lm_codes,
         dual_coef=weights,
-        intercept=y_mean,
+        intercept=intercept,
         gamma=gamma,
         encoding=encoding,
         seq_length=seq_len,
@@ -194,6 +273,83 @@ def _fit_nystrom_krr(
     )
 
 
+def sample_balanced_harpe(
+    targets: Sequence[float] | np.ndarray,
+    n_samples: int,
+    *,
+    active_threshold: float = 1.0,
+    active_fraction: float = 0.5,
+    random_state: int = 42,
+) -> np.ndarray:
+    """Return Kadonaga-style balanced active/inactive indices for HARPE SVR training or testing.
+
+    In Vo ngoc et al. (2020, 2023), ~50% of the 200,000 DPR training sequences have
+    activity ``>= 1.0`` and ~50% have activity ``< 1.0`` so high-activity promoters
+    are well represented rather than drowned out by inactive background variants.
+    """
+    y = np.asarray(targets, dtype=np.float64).ravel()
+    n_total = y.shape[0]
+    if n_samples <= 0 or n_samples > n_total:
+        raise ValueError(f"n_samples ({n_samples}) must be in [1, {n_total}].")
+    if not (0.0 <= active_fraction <= 1.0):
+        raise ValueError(f"active_fraction must be in [0, 1], got {active_fraction}.")
+
+    rng = np.random.default_rng(random_state)
+    act_idx = np.where(y >= active_threshold)[0]
+    inact_idx = np.where(y < active_threshold)[0]
+
+    want_act = round(n_samples * active_fraction)
+    n_act = min(want_act, act_idx.shape[0])
+    n_inact = min(n_samples - n_act, inact_idx.shape[0])
+    # Top up from whichever pool still has room if one side was smaller than requested
+    rem = n_samples - (n_act + n_inact)
+    if rem > 0:
+        if act_idx.shape[0] - n_act >= rem:
+            n_act += rem
+        else:
+            n_inact += rem
+
+    chosen = np.concatenate(
+        [
+            rng.choice(act_idx, size=n_act, replace=False) if n_act > 0 else np.empty(0, dtype=np.int64),
+            rng.choice(inact_idx, size=n_inact, replace=False) if n_inact > 0 else np.empty(0, dtype=np.int64),
+        ]
+    )
+    rng.shuffle(chosen)
+    return chosen
+
+
+def _split_train_val(
+    y: np.ndarray,
+    val_fraction: float,
+    stratify_bins: int | None,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(train_idx, val_idx)`` using uniform random or quantile-stratified splitting."""
+    n_total = y.shape[0]
+    if stratify_bins is None or stratify_bins <= 1:
+        perm = rng.permutation(n_total)
+        n_val = max(1, round(n_total * val_fraction))
+        return perm[n_val:], perm[:n_val]
+
+    order = np.argsort(y)
+    bins = np.array_split(order, min(int(stratify_bins), n_total))
+    train_parts: list[np.ndarray] = []
+    val_parts: list[np.ndarray] = []
+    for b in bins:
+        if len(b) == 0:
+            continue
+        perm_b = rng.permutation(b)
+        nv = min(len(b) - 1, max(1, round(len(b) * val_fraction))) if len(b) > 1 else 0
+        val_parts.append(perm_b[:nv])
+        train_parts.append(perm_b[nv:])
+    train_idx = np.concatenate(train_parts)
+    val_idx = np.concatenate(val_parts)
+    rng.shuffle(train_idx)
+    rng.shuffle(val_idx)
+    return train_idx, val_idx
+
+
 def train_svr(
     sequences: Sequence[str] | np.ndarray,
     targets: Sequence[float] | np.ndarray,
@@ -203,6 +359,8 @@ def train_svr(
     C: float = 10.0,
     gamma: float = 0.1,
     epsilon: float = 0.5,
+    scale_y: bool = False,
+    target_transform: TargetTransform = "none",
     cache_size: float = 2000.0,
     # Nyström-specific options
     n_landmarks: int = 8192,
@@ -212,6 +370,7 @@ def train_svr(
     use_gpu: bool = True,
     # Evaluation & metadata
     val_fraction: float = 0.0,
+    stratify_bins: int | None = None,
     random_state: int = 42,
     tss_start: int | None = None,
     tss_end: int | None = None,
@@ -229,13 +388,23 @@ def train_svr(
         - ``"auto"``: selects ``"cuml"`` if RAPIDS cuML is installed, otherwise ``"sklearn"``.
         - ``"cuml"``: exact GPU RBF epsilon-SVR via ``cuml.svm.SVR``.
         - ``"sklearn"``: exact CPU RBF epsilon-SVR via ``sklearn.svm.SVR``.
-        - ``"nystrom"``: fast CuPy (GPU) / NumPy (CPU) Nyström RBF Kernel Ridge approximation
+        - ``"nystrom"``: fast CuPy (GPU) / Numba-CPU Nyström RBF Kernel Ridge approximation
           that exports into the exact same :class:`HarpeSVR` inference representation.
     encoding : {"onehot", "r_treatment"}
         Sequence feature encoding (``"onehot"`` recommended for new models, matching 2026 Inr models).
     C, gamma, epsilon : float
-        RBF epsilon-SVR hyperparameters (``gamma=0.1, C=10.0, epsilon=0.5`` are typical HARPE defaults).
+        RBF epsilon-SVR hyperparameters (``gamma=0.1, C=10.0, epsilon=0.5`` are typical HARPE defaults;
+        2020/2023 R models used ``epsilon=0.1`` with ``encoding="r_treatment"``).
+    scale_y : bool
+        If True, standardize training targets before fitting ``sklearn`` / ``cuml`` SVR and store
+        ``y_center`` / ``y_scale`` on the returned :class:`HarpeSVR`.
+    target_transform : {"none", "log1p"}
+        Optional variance-stabilizing target transform applied during fitting and inverted
+        automatically via ``expm1`` during prediction (``"log1p"`` substantially improves
+        accuracy on heavy-tailed HARPE score distributions).
     """
+    if target_transform not in ("none", "log1p"):
+        raise ValueError(f"Unsupported target_transform: {target_transform!r}")
     codes, _ = encode_uint8(sequences, allow_ambiguous=False)
     y = np.asarray(targets, dtype=np.float64).ravel()
     if codes.shape[0] != y.shape[0]:
@@ -244,15 +413,11 @@ def train_svr(
         raise ValueError("At least 2 sequences are required for training.")
 
     rng = np.random.default_rng(random_state)
-    n_total = codes.shape[0]
 
     if val_fraction > 0.0:
         if not (0.0 < val_fraction < 1.0):
             raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}.")
-        perm = rng.permutation(n_total)
-        n_val = max(1, round(n_total * val_fraction))
-        val_idx = perm[:n_val]
-        train_idx = perm[n_val:]
+        train_idx, val_idx = _split_train_val(y, val_fraction, stratify_bins, rng)
         train_codes, train_y = codes[train_idx], y[train_idx]
         val_codes, val_y = codes[val_idx], y[val_idx]
     else:
@@ -262,6 +427,21 @@ def train_svr(
     resolved = backend
     if resolved == "auto":
         resolved = "cuml" if cuml_available() else "sklearn"
+
+    if target_transform == "log1p":
+        if np.any(train_y <= -1.0):
+            raise ValueError("target_transform='log1p' requires all training targets > -1.0.")
+        fit_y = np.log1p(train_y)
+    else:
+        fit_y = train_y
+
+    y_center = 0.0
+    y_scale = 1.0
+    if scale_y and resolved in ("sklearn", "cuml"):
+        y_center = float(np.mean(fit_y))
+        std = float(np.std(fit_y, ddof=1)) if fit_y.shape[0] > 1 else 1.0
+        y_scale = std if std > 0.0 else 1.0
+        fit_y = (fit_y - y_center) / y_scale
 
     t0 = time.perf_counter()
     if resolved == "sklearn":
@@ -275,11 +455,21 @@ def train_svr(
             epsilon=float(epsilon),
             cache_size=float(cache_size),
         )
-        est.fit(x_train, train_y)
+        est.fit(x_train, fit_y)
         model = from_sklearn_svr(est, encoding=encoding, name=name)
+        model.y_center = y_center
+        model.y_scale = y_scale
+        model.target_transform = target_transform
         model.tss_start = tss_start
         model.tss_end = tss_end
-        params = {"C": C, "gamma": gamma, "epsilon": epsilon, "encoding": encoding}
+        params = {
+            "C": C,
+            "gamma": gamma,
+            "epsilon": epsilon,
+            "encoding": encoding,
+            "scale_y": scale_y,
+            "target_transform": target_transform,
+        }
     elif resolved == "cuml":
         if not cuml_available():
             raise ImportError(
@@ -296,16 +486,26 @@ def train_svr(
             epsilon=float(epsilon),
             cache_size=float(cache_size),
         )
-        est.fit(x_train, train_y.astype(np.float32))
+        est.fit(x_train, fit_y.astype(np.float32))
         model = from_sklearn_svr(est, encoding=encoding, name=name)
+        model.y_center = y_center
+        model.y_scale = y_scale
+        model.target_transform = target_transform
         model.tss_start = tss_start
         model.tss_end = tss_end
         model.metadata["source_format"] = "cuml_svr"
-        params = {"C": C, "gamma": gamma, "epsilon": epsilon, "encoding": encoding}
+        params = {
+            "C": C,
+            "gamma": gamma,
+            "epsilon": epsilon,
+            "encoding": encoding,
+            "scale_y": scale_y,
+            "target_transform": target_transform,
+        }
     elif resolved == "nystrom":
         model = _fit_nystrom_krr(
             train_codes,
-            train_y,
+            fit_y,
             encoding=encoding,
             gamma=gamma,
             alpha=alpha,
@@ -318,11 +518,13 @@ def train_svr(
             tss_end=tss_end,
             name=name,
         )
+        model.target_transform = target_transform
         params = {
             "gamma": gamma,
             "alpha": alpha,
             "n_landmarks": model.n_support,
             "encoding": encoding,
+            "target_transform": target_transform,
             "use_gpu": bool(use_gpu and cupy_available()),
         }
     else:
@@ -330,15 +532,16 @@ def train_svr(
     fit_seconds = time.perf_counter() - t0
 
     train_pred = model.predict(train_codes, deduplicate=False)
-    train_r2, train_pearson = _r2_and_pearson(train_y, train_pred)
+    train_r2, train_pearson, train_spearman = _eval_metrics(train_y, train_pred)
 
     val_r2: float | None = None
     val_pearson: float | None = None
+    val_spearman: float | None = None
     n_val_out = 0
     if val_codes is not None and val_y is not None:
         n_val_out = val_codes.shape[0]
         val_pred = model.predict(val_codes, deduplicate=False)
-        val_r2, val_pearson = _r2_and_pearson(val_y, val_pred)
+        val_r2, val_pearson, val_spearman = _eval_metrics(val_y, val_pred)
 
     return TrainResult(
         model=model,
@@ -348,8 +551,10 @@ def train_svr(
         n_val=n_val_out,
         train_r2=train_r2,
         train_pearson=train_pearson,
+        train_spearman=train_spearman,
         val_r2=val_r2,
         val_pearson=val_pearson,
+        val_spearman=val_spearman,
         params=params,
     )
 
@@ -365,11 +570,23 @@ def grid_search_svr(
     epsilons: Sequence[float] = (0.1, 0.5),
     alphas: Sequence[float] = (0.1, 1.0, 10.0),
     n_landmarks: int = 8192,
+    landmark_strategy: Literal["stratified", "random"] = "stratified",
+    chunk_size: int = 8192,
+    use_gpu: bool = True,
+    scale_y: bool = False,
+    target_transform: TargetTransform = "none",
+    cache_size: float = 2000.0,
     val_fraction: float = 0.1,
+    stratify_bins: int | None = None,
     random_state: int = 42,
+    tss_start: int | None = None,
+    tss_end: int | None = None,
     name: str = "custom_harpe_svr",
 ) -> tuple[TrainResult, list[dict[str, Any]]]:
     """Run a hyperparameter grid search over validation R² and return ``(best_result, table)``."""
+    if not (0.0 < val_fraction < 1.0):
+        raise ValueError(f"grid_search_svr requires val_fraction in (0, 1), got {val_fraction}.")
+
     codes, _ = encode_uint8(sequences, allow_ambiguous=False)
     y = np.asarray(targets, dtype=np.float64).ravel()
 
@@ -389,6 +606,8 @@ def grid_search_svr(
             for g in gammas
             for e in epsilons
         ]
+    if not grid:
+        raise ValueError("Hyperparameter grid is empty.")
 
     for hp in grid:
         res = train_svr(
@@ -399,16 +618,26 @@ def grid_search_svr(
             C=hp.get("C", 10.0),
             gamma=hp["gamma"],
             epsilon=hp.get("epsilon", 0.5),
+            scale_y=scale_y,
+            target_transform=target_transform,
+            cache_size=cache_size,
             alpha=hp.get("alpha", 1.0),
             n_landmarks=n_landmarks,
+            landmark_strategy=landmark_strategy,
+            chunk_size=chunk_size,
+            use_gpu=use_gpu,
             val_fraction=val_fraction,
+            stratify_bins=stratify_bins,
             random_state=random_state,
+            tss_start=tss_start,
+            tss_end=tss_end,
             name=name,
         )
         row = {
             **hp,
             "val_r2": res.val_r2,
             "val_pearson": res.val_pearson,
+            "val_spearman": res.val_spearman,
             "train_r2": res.train_r2,
             "n_support": res.model.n_support,
             "fit_seconds": res.fit_seconds,

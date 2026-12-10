@@ -1,4 +1,4 @@
-"""Numerical equivalence tests across sklearn, NumPy, Numba, LUT, and CuPy backends."""
+"""Numerical equivalence tests across sklearn, Numba, LUT, and CuPy backends."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from sklearn.svm import SVR
 
-from harpe_svr.backends import cupy_available, numba_available
+from harpe_svr.backends import cupy_available
 from harpe_svr.encoding import decode_uint8, encode_features, reverse_complement
 from harpe_svr.io import from_sklearn_svr
 from harpe_svr.model import score_promoters
@@ -49,18 +49,11 @@ def test_backends_match_sklearn_exact(encoding: str, seq_len: int) -> None:
 
     expected = est.predict(encode_features(q_codes, encoding=encoding, dtype=np.float64))
 
-    pred_np64 = model.predict(q_seqs, backend="numpy", dtype="float64")
-    np.testing.assert_allclose(pred_np64, expected, rtol=1e-12, atol=1e-12)
+    pred_nb64 = model.predict(q_seqs, backend="numba", dtype="float64")
+    np.testing.assert_allclose(pred_nb64, expected, rtol=1e-12, atol=1e-12)
 
-    pred_np32 = model.predict(q_seqs, backend="numpy", dtype="float32")
-    np.testing.assert_allclose(pred_np32, expected, rtol=1e-4, atol=1e-4)
-
-    if numba_available():
-        pred_nb64 = model.predict(q_seqs, backend="numba", dtype="float64")
-        np.testing.assert_allclose(pred_nb64, expected, rtol=1e-12, atol=1e-12)
-
-        pred_nb32 = model.predict(q_seqs, backend="numba", dtype="float32")
-        np.testing.assert_allclose(pred_nb32, expected, rtol=1e-4, atol=1e-4)
+    pred_nb32 = model.predict(q_seqs, backend="numba", dtype="float32")
+    np.testing.assert_allclose(pred_nb32, expected, rtol=1e-4, atol=1e-4)
 
     if cupy_available():
         pred_cp64 = model.predict(q_seqs, backend="cupy", dtype="float64")
@@ -70,19 +63,23 @@ def test_backends_match_sklearn_exact(encoding: str, seq_len: int) -> None:
         np.testing.assert_allclose(pred_cp32, expected, rtol=1e-4, atol=1e-4)
 
 
-def test_long_sequence_fallback_numba_and_numpy() -> None:
+def test_long_sequence_numba_general_kernel() -> None:
     # L = 36 > 32 exercises the general uint8 distance-table Numba kernel
     est, model = _fit_reference_svr(seq_len=36, encoding="r_treatment", n_train=150)
     rng = np.random.default_rng(55)
     q_codes = rng.integers(0, 4, size=(40, 36), dtype=np.uint8)
     expected = est.predict(encode_features(q_codes, encoding="r_treatment", dtype=np.float64))
 
-    pred_np = model.predict(q_codes, backend="numpy", dtype="float64")
-    np.testing.assert_allclose(pred_np, expected, rtol=1e-12, atol=1e-12)
+    pred_nb = model.predict(q_codes, backend="numba", dtype="float64")
+    np.testing.assert_allclose(pred_nb, expected, rtol=1e-12, atol=1e-12)
 
-    if numba_available():
-        pred_nb = model.predict(q_codes, backend="numba", dtype="float64")
-        np.testing.assert_allclose(pred_nb, expected, rtol=1e-12, atol=1e-12)
+    # Also verify chunked iter_scan for L > 32 matches scan()
+    long_dna = "ACGT" * 20
+    full_pos, full_sc = model.scan(long_dna, stride=3, strand="+", dtype="float64")
+    chunked = list(model.iter_scan(long_dna, stride=3, strand="+", dtype="float64", chunk_size=4))
+    assert len(chunked) > 1
+    np.testing.assert_array_equal(np.concatenate([p for _, p, _ in chunked]), full_pos)
+    np.testing.assert_allclose(np.concatenate([s for _, _, s in chunked]), full_sc, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
@@ -122,6 +119,52 @@ def test_ambiguous_bases_and_scan_both_strands() -> None:
     assert np.isnan(sc_rev[5])
 
 
+    # Verify stride > 1 alignment and small chunk_size consistency
+    both_s3 = model.scan(dna, stride=3, strand="both", dtype="float64", chunk_size=2)
+    pos_f3, sc_f3 = both_s3["+"]
+    pos_r3, sc_r3 = both_s3["-"]
+    assert np.array_equal(pos_f3, pos_r3)
+    assert list(pos_f3) == list(range(0, len(dna) - 10 + 1, 3))
+    for p, sf, sr in zip(pos_f3, sc_f3, sc_r3):
+        win = dna[p : p + 10]
+        if "N" in win:
+            assert np.isnan(sf) and np.isnan(sr)
+        else:
+            assert np.isclose(sf, model.predict([win], dtype="float64")[0], atol=1e-12)
+            assert np.isclose(
+                sr, model.predict([reverse_complement(win)], dtype="float64")[0], atol=1e-12
+            )
+
+    if cupy_available():
+        both_gpu = model.scan(dna, stride=3, strand="both", backend="cupy", dtype="float32", chunk_size=3)
+        np.testing.assert_array_equal(both_gpu["+"][0], pos_f3)
+        np.testing.assert_allclose(both_gpu["+"][1], sc_f3, rtol=1e-5, atol=1e-5, equal_nan=True)
+        np.testing.assert_allclose(both_gpu["-"][1], sc_r3, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+def test_numba_sv_parallel_small_batch_matches_large(encoding: str) -> None:
+    from harpe_svr.model import HarpeSVR
+
+    rng = np.random.default_rng(77)
+    seq_len = 12
+    n_sv = 5000  # >= 4096 triggers SV-parallel path for n_q <= 16
+    model = HarpeSVR(
+        sv_codes=rng.integers(0, 4, size=(n_sv, seq_len), dtype=np.uint8),
+        dual_coef=rng.normal(0.0, 1.0, size=n_sv),
+        intercept=0.25,
+        gamma=0.1,
+        encoding=encoding,
+        seq_length=seq_len,
+    )
+    q = rng.integers(0, 4, size=(32, seq_len), dtype=np.uint8)
+    p_large = model.predict(q, backend="numba", dtype="float64", deduplicate=False)
+    p_small1 = model.predict(q[:1], backend="numba", dtype="float64", deduplicate=False)
+    p_small5 = model.predict(q[:5], backend="numba", dtype="float64", deduplicate=False)
+    np.testing.assert_allclose(p_small1, p_large[:1], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(p_small5, p_large[:5], rtol=1e-11, atol=1e-11)
+
+
 def test_score_promoters_multi_model() -> None:
     _, tata = _fit_reference_svr(seq_len=12, encoding="r_treatment", n_train=80, seed=1)
     tata.tss_start, tata.tss_end = -32, -21
@@ -132,10 +175,15 @@ def test_score_promoters_multi_model() -> None:
 
     rng = np.random.default_rng(10)
     promoters = decode_uint8(rng.integers(0, 4, size=(15, 100), dtype=np.uint8))
+    # Pass an iterator to verify it isn't exhausted after the first model
     res = score_promoters(
-        promoters, tss_offset=50, models={"tata": tata, "inr": inr, "dpr": dpr}
+        (p for p in promoters), tss_offset=50, models={"tata": tata, "inr": inr, "dpr": dpr}
     )
     assert set(res.keys()) == {"tata", "inr", "dpr"}
     for arr in res.values():
         assert arr.shape == (15,)
         assert np.all(np.isfinite(arr))
+
+    # Duplicate names in a sequence of models must raise ValueError
+    with pytest.raises(ValueError, match="Duplicate model name"):
+        score_promoters(promoters, tss_offset=50, models=[tata, tata])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 
@@ -22,15 +23,14 @@ def default_cache_dir() -> Path:
 
 def _download_geo_asset(spec: ModelSpec, raw_dir: Path) -> Path:
     raw_dir.mkdir(parents=True, exist_ok=True)
-    target = raw_dir / spec.filename
-    if target.exists() and target.stat().st_size > 0:
-        return target
+    has_tqdm = importlib.util.find_spec("tqdm") is not None
+    known_hash = f"sha256:{spec.sha256}" if spec.sha256 else None
     downloaded = pooch.retrieve(
         url=spec.url,
-        known_hash=None,
+        known_hash=known_hash,
         fname=spec.filename,
         path=raw_dir,
-        progressbar=True,
+        progressbar=has_tqdm,
     )
     return Path(downloaded)
 
@@ -81,7 +81,7 @@ def load_model(
 ) -> HarpeSVR:
     """Load a :class:`HarpeSVR` model by local path or registered official GEO model name/alias."""
     path = Path(name_or_path)
-    if path.exists():
+    if path.is_file():
         suffix = path.suffix.lower()
         name_lower = path.name.lower()
         if suffix == ".npz":
