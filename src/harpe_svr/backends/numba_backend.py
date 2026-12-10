@@ -1,8 +1,11 @@
-"""Parallel Numba CPU inference backend using bit-packed uint64 POPCNT + exp LUT."""
+"""Parallel Numba CPU inference backend using hardware POPCNT + register-blocked LUT kernels."""
 
 from __future__ import annotations
 
 import numpy as np
+from llvmlite import ir
+from numba import njit, prange, types
+from numba.extending import intrinsic
 
 from harpe_svr.encoding import (
     build_exp_lut,
@@ -12,101 +15,376 @@ from harpe_svr.encoding import (
 )
 from harpe_svr.registry import EncodingType
 
-try:
-    from numba import njit, prange
 
-    _HAS_NUMBA = True
-except ImportError:  # pragma: no cover
-    _HAS_NUMBA = False
+@intrinsic
+def _ctpop_u64(typingctx, val):
+    """Emit LLVM's hardware ``llvm.ctpop.i64`` intrinsic (POPCNT / VPOPCNTQ / CNT)."""
+    sig = types.int64(types.uint64)
+
+    def codegen(context, builder, signature, args):
+        i64 = ir.IntType(64)
+        fnty = ir.FunctionType(i64, [i64])
+        fn = builder.module.declare_intrinsic("llvm.ctpop", [i64], fnty)
+        return builder.call(fn, args)
+
+    return sig, codegen
 
 
-def numba_available() -> bool:
-    """Return True if Numba is installed."""
-    return _HAS_NUMBA
+@njit(parallel=True, cache=True)
+def _score_onehot_packed_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut_h: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """Register-blocked (8 queries/block) exact one-hot RBF scorer."""
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    out = np.empty(n_q, dtype=np.float64)
+
+    n_blocks = n_q // 8
+    for b in prange(n_blocks):
+        j = b * 8
+        q0 = q_packed[j]
+        q1 = q_packed[j + 1]
+        q2 = q_packed[j + 2]
+        q3 = q_packed[j + 3]
+        q4 = q_packed[j + 4]
+        q5 = q_packed[j + 5]
+        q6 = q_packed[j + 6]
+        q7 = q_packed[j + 7]
+        a0 = intercept
+        a1 = intercept
+        a2 = intercept
+        a3 = intercept
+        a4 = intercept
+        a5 = intercept
+        a6 = intercept
+        a7 = intercept
+        for i in range(n_sv):
+            sv = sv_packed[i]
+            c = dual_coef[i]
+            d0 = q0 ^ sv
+            a0 += c * exp_lut_h[_ctpop_u64((d0 | (d0 >> one)) & mask_even)]
+            d1 = q1 ^ sv
+            a1 += c * exp_lut_h[_ctpop_u64((d1 | (d1 >> one)) & mask_even)]
+            d2 = q2 ^ sv
+            a2 += c * exp_lut_h[_ctpop_u64((d2 | (d2 >> one)) & mask_even)]
+            d3 = q3 ^ sv
+            a3 += c * exp_lut_h[_ctpop_u64((d3 | (d3 >> one)) & mask_even)]
+            d4 = q4 ^ sv
+            a4 += c * exp_lut_h[_ctpop_u64((d4 | (d4 >> one)) & mask_even)]
+            d5 = q5 ^ sv
+            a5 += c * exp_lut_h[_ctpop_u64((d5 | (d5 >> one)) & mask_even)]
+            d6 = q6 ^ sv
+            a6 += c * exp_lut_h[_ctpop_u64((d6 | (d6 >> one)) & mask_even)]
+            d7 = q7 ^ sv
+            a7 += c * exp_lut_h[_ctpop_u64((d7 | (d7 >> one)) & mask_even)]
+        out[j] = a0
+        out[j + 1] = a1
+        out[j + 2] = a2
+        out[j + 3] = a3
+        out[j + 4] = a4
+        out[j + 5] = a5
+        out[j + 6] = a6
+        out[j + 7] = a7
+
+    for j in prange(n_blocks * 8, n_q):
+        q = q_packed[j]
+        acc = intercept
+        for i in range(n_sv):
+            d = q ^ sv_packed[i]
+            acc += dual_coef[i] * exp_lut_h[_ctpop_u64((d | (d >> one)) & mask_even)]
+        out[j] = acc
+    return out
 
 
-if _HAS_NUMBA:
-
-    @njit(inline="always")
-    def _popcount_even_u64(x: np.uint64) -> np.int64:
-        """Exact popcount for a uint64 where only even bits (0, 2, ..., 62) may be set."""
-        x = (x & np.uint64(0x3333333333333333)) + (
-            (x >> np.uint64(2)) & np.uint64(0x3333333333333333)
-        )
-        x = (x + (x >> np.uint64(4))) & np.uint64(0x0F0F0F0F0F0F0F0F)
-        return np.int64((x * np.uint64(0x0101010101010101)) >> np.uint64(56))
-
-    @njit(parallel=True, cache=True)
-    def _score_onehot_packed_f64(
-        q_packed: np.ndarray,
-        sv_packed: np.ndarray,
-        dual_coef: np.ndarray,
-        exp_lut_h: np.ndarray,
-        intercept: float,
-    ) -> np.ndarray:
-        n_q = q_packed.shape[0]
-        n_sv = sv_packed.shape[0]
-        mask_even = np.uint64(0x5555555555555555)
-        out = np.empty(n_q, dtype=np.float64)
-        for j in prange(n_q):
+@njit(parallel=True, cache=True)
+def _score_onehot_small_q_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut_h: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """SV-parallel scorer for small query batches (uses all CPU cores even for n_q=1)."""
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
             q = q_packed[j]
-            acc = intercept
-            for i in range(n_sv):
-                diff = q ^ sv_packed[i]
-                mm = (diff | (diff >> np.uint64(1))) & mask_even
-                h = _popcount_even_u64(mm)
-                acc += dual_coef[i] * exp_lut_h[h]
-            out[j] = acc
-        return out
+            acc = 0.0
+            for i in range(s0, s1):
+                d = q ^ sv_packed[i]
+                acc += dual_coef[i] * exp_lut_h[_ctpop_u64((d | (d >> one)) & mask_even)]
+            partials[t, j] = acc
+    out = np.empty(n_q, dtype=np.float64)
+    for j in range(n_q):
+        s = intercept
+        for t in range(n_chunks):
+            s += partials[t, j]
+        out[j] = s
+    return out
 
-    @njit(parallel=True, cache=True)
-    def _score_rtreatment_packed_f64(
-        q_packed: np.ndarray,
-        q_nz: np.ndarray,
-        sv_packed: np.ndarray,
-        sv_nz: np.ndarray,
-        dual_coef: np.ndarray,
-        exp_lut: np.ndarray,
-        intercept: float,
-    ) -> np.ndarray:
-        n_q = q_packed.shape[0]
-        n_sv = sv_packed.shape[0]
-        mask_even = np.uint64(0x5555555555555555)
-        out = np.empty(n_q, dtype=np.float64)
-        for j in prange(n_q):
+
+@njit(parallel=True, cache=True)
+def _score_rtreatment_packed_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """Register-blocked (6 queries/block) single-POPCNT r_treatment RBF scorer.
+
+    Uses disjoint even/odd bit packing: ``popcnt(mm | ((mm & qn & sn) << 1))``
+    computes the exact squared Euclidean distance in one hardware POPCNT instruction,
+    and derives ``sn`` on the fly in registers to save 33% memory bandwidth.
+    """
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    out = np.empty(n_q, dtype=np.float64)
+
+    n_blocks = n_q // 6
+    for b in prange(n_blocks):
+        j = b * 6
+        q0 = q_packed[j]
+        q1 = q_packed[j + 1]
+        q2 = q_packed[j + 2]
+        q3 = q_packed[j + 3]
+        q4 = q_packed[j + 4]
+        q5 = q_packed[j + 5]
+        n0 = q_nz[j]
+        n1 = q_nz[j + 1]
+        n2 = q_nz[j + 2]
+        n3 = q_nz[j + 3]
+        n4 = q_nz[j + 4]
+        n5 = q_nz[j + 5]
+        a0 = intercept
+        a1 = intercept
+        a2 = intercept
+        a3 = intercept
+        a4 = intercept
+        a5 = intercept
+        for i in range(n_sv):
+            sv = sv_packed[i]
+            sn = ((sv | (sv >> one)) & mask_even) | one
+            c = dual_coef[i]
+            d0 = q0 ^ sv
+            m0 = (d0 | (d0 >> one)) & mask_even
+            a0 += c * exp_lut[_ctpop_u64(m0 | ((m0 & n0 & sn) << one))]
+            d1 = q1 ^ sv
+            m1 = (d1 | (d1 >> one)) & mask_even
+            a1 += c * exp_lut[_ctpop_u64(m1 | ((m1 & n1 & sn) << one))]
+            d2 = q2 ^ sv
+            m2 = (d2 | (d2 >> one)) & mask_even
+            a2 += c * exp_lut[_ctpop_u64(m2 | ((m2 & n2 & sn) << one))]
+            d3 = q3 ^ sv
+            m3 = (d3 | (d3 >> one)) & mask_even
+            a3 += c * exp_lut[_ctpop_u64(m3 | ((m3 & n3 & sn) << one))]
+            d4 = q4 ^ sv
+            m4 = (d4 | (d4 >> one)) & mask_even
+            a4 += c * exp_lut[_ctpop_u64(m4 | ((m4 & n4 & sn) << one))]
+            d5 = q5 ^ sv
+            m5 = (d5 | (d5 >> one)) & mask_even
+            a5 += c * exp_lut[_ctpop_u64(m5 | ((m5 & n5 & sn) << one))]
+        out[j] = a0
+        out[j + 1] = a1
+        out[j + 2] = a2
+        out[j + 3] = a3
+        out[j + 4] = a4
+        out[j + 5] = a5
+
+    for j in prange(n_blocks * 6, n_q):
+        q = q_packed[j]
+        qn = q_nz[j]
+        acc = intercept
+        for i in range(n_sv):
+            sv = sv_packed[i]
+            sn = ((sv | (sv >> one)) & mask_even) | one
+            d = q ^ sv
+            m = (d | (d >> one)) & mask_even
+            acc += dual_coef[i] * exp_lut[_ctpop_u64(m | ((m & qn & sn) << one))]
+        out[j] = acc
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _score_rtreatment_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """SV-parallel r_treatment scorer for small query batches."""
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
             q = q_packed[j]
             qn = q_nz[j]
-            acc = intercept
-            for i in range(n_sv):
-                diff = q ^ sv_packed[i]
-                mm = (diff | (diff >> np.uint64(1))) & mask_even
-                d2 = _popcount_even_u64(mm) + _popcount_even_u64(mm & qn & sv_nz[i])
-                acc += dual_coef[i] * exp_lut[d2]
-            out[j] = acc
-        return out
+            acc = 0.0
+            for i in range(s0, s1):
+                sv = sv_packed[i]
+                sn = ((sv | (sv >> one)) & mask_even) | one
+                d = q ^ sv
+                m = (d | (d >> one)) & mask_even
+                acc += dual_coef[i] * exp_lut[_ctpop_u64(m | ((m & qn & sn) << one))]
+            partials[t, j] = acc
+    out = np.empty(n_q, dtype=np.float64)
+    for j in range(n_q):
+        s = intercept
+        for t in range(n_chunks):
+            s += partials[t, j]
+        out[j] = s
+    return out
 
-    @njit(parallel=True, cache=True)
-    def _score_general_uint8_f64(
-        q_codes: np.ndarray,
-        sv_codes: np.ndarray,
-        dual_coef: np.ndarray,
-        pos_dist: np.ndarray,
-        exp_lut: np.ndarray,
-        intercept: float,
-    ) -> np.ndarray:
-        """Exact fallback for L > 32 using uint8[n_sv, L] + pos_dist[L, 4, 4] + exp_lut."""
-        n_q, seq_len = q_codes.shape
-        n_sv = sv_codes.shape[0]
-        out = np.empty(n_q, dtype=np.float64)
-        for j in prange(n_q):
-            acc = intercept
-            for i in range(n_sv):
-                d2 = 0
-                for p in range(seq_len):
-                    d2 += pos_dist[p, q_codes[j, p], sv_codes[i, p]]
-                acc += dual_coef[i] * exp_lut[d2]
-            out[j] = acc
-        return out
+
+@njit(parallel=True, cache=True)
+def _score_general_uint8_f64(
+    q_codes: np.ndarray,
+    sv_codes: np.ndarray,
+    dual_coef: np.ndarray,
+    pos_dist: np.ndarray,
+    exp_lut: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """Exact parallel Numba scorer for L > 32 using uint8 codes + pos_dist + exp_lut."""
+    n_q, seq_len = q_codes.shape
+    n_sv = sv_codes.shape[0]
+    out = np.empty(n_q, dtype=np.float64)
+    for j in prange(n_q):
+        acc = intercept
+        for i in range(n_sv):
+            d2 = 0
+            for p in range(seq_len):
+                d2 += pos_dist[p, q_codes[j, p], sv_codes[i, p]]
+            acc += dual_coef[i] * exp_lut[d2]
+        out[j] = acc
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _rbf_gram_onehot_packed_f64(
+    a_packed: np.ndarray,
+    b_packed: np.ndarray,
+    exp_lut_h: np.ndarray,
+) -> np.ndarray:
+    n_a = a_packed.shape[0]
+    n_b = b_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    out = np.empty((n_a, n_b), dtype=np.float64)
+    for i in prange(n_a):
+        ai = a_packed[i]
+        for j in range(n_b):
+            d = ai ^ b_packed[j]
+            out[i, j] = exp_lut_h[_ctpop_u64((d | (d >> one)) & mask_even)]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _rbf_gram_rtreatment_packed_f64(
+    a_packed: np.ndarray,
+    a_nz: np.ndarray,
+    b_packed: np.ndarray,
+    exp_lut: np.ndarray,
+) -> np.ndarray:
+    n_a = a_packed.shape[0]
+    n_b = b_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    out = np.empty((n_a, n_b), dtype=np.float64)
+    for i in prange(n_a):
+        ai = a_packed[i]
+        an = a_nz[i]
+        for j in range(n_b):
+            bj = b_packed[j]
+            bn = ((bj | (bj >> one)) & mask_even) | one
+            d = ai ^ bj
+            m = (d | (d >> one)) & mask_even
+            out[i, j] = exp_lut[_ctpop_u64(m | ((m & an & bn) << one))]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _rbf_gram_general_uint8_f64(
+    a_codes: np.ndarray,
+    b_codes: np.ndarray,
+    pos_dist: np.ndarray,
+    exp_lut: np.ndarray,
+) -> np.ndarray:
+    """Exact parallel Numba RBF Gram matrix for any sequence length (L > 32)."""
+    n_a, seq_len = a_codes.shape
+    n_b = b_codes.shape[0]
+    out = np.empty((n_a, n_b), dtype=np.float64)
+    for i in prange(n_a):
+        for j in range(n_b):
+            d2 = 0
+            for p in range(seq_len):
+                d2 += pos_dist[p, a_codes[i, p], b_codes[j, p]]
+            out[i, j] = exp_lut[d2]
+    return out
+
+
+def rbf_gram_numba(
+    a_codes: np.ndarray,
+    b_codes: np.ndarray,
+    gamma: float,
+    encoding: EncodingType,
+    *,
+    a_packed: np.ndarray | None = None,
+    b_packed: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute exact RBF kernel matrix ``K[len(a), len(b)]`` via Numba POPCNT/LUT kernels."""
+    seq_len = a_codes.shape[1]
+    if seq_len > 32:
+        pos_dist = build_pos_dist_table(seq_len, encoding)
+        exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
+        return _rbf_gram_general_uint8_f64(
+            np.ascontiguousarray(a_codes, dtype=np.uint8),
+            np.ascontiguousarray(b_codes, dtype=np.uint8),
+            pos_dist,
+            exp_lut,
+        )
+    if a_packed is None:
+        a_packed = pack_2bit(a_codes)
+    if b_packed is None:
+        b_packed = pack_2bit(b_codes)
+    if encoding == "onehot":
+        exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
+        return _rbf_gram_onehot_packed_f64(a_packed, b_packed, exp_lut_h)
+    if encoding == "r_treatment":
+        a_nz = pack_nonzero_mask(a_packed, "r_treatment")
+        exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
+        return _rbf_gram_rtreatment_packed_f64(a_packed, a_nz, b_packed, exp_lut)
+    raise ValueError(f"Unsupported encoding: {encoding!r}")
 
 
 def predict_numba(
@@ -121,41 +399,52 @@ def predict_numba(
     dtype: np.dtype | type = np.float64,
     sv_packed: np.ndarray | None = None,
     sv_nz: np.ndarray | None = None,
+    q_packed: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluate exact RBF SVR scores with parallel Numba bit-packed POPCNT + LUT kernels.
+    """Evaluate exact RBF SVR scores with parallel Numba hardware-POPCNT + LUT kernels.
 
     Always accumulates in ``float64`` (avoiding catastrophic cancellation on large-C
     HARPE models where ``sum(|dual_coef|) > 1e7``) at full speed, then casts the output
     to ``dtype``.
     """
-    if not _HAS_NUMBA:  # pragma: no cover
-        raise ImportError("Numba is required for backend='numba'. Install with `pip install numba`.")
-
     n_queries, seq_len = query_codes.shape
     out_dtype = np.dtype(dtype)
     if n_queries == 0:
         return np.empty((0,), dtype=out_dtype)
 
     coef_f64 = np.ascontiguousarray(dual_coef, dtype=np.float64)
+    n_sv = coef_f64.shape[0]
+    _ = sv_nz  # Derived on-the-fly in registers for lower memory bandwidth
 
     if seq_len <= 32:
-        q_packed = pack_2bit(query_codes)
+        if q_packed is None:
+            q_packed = pack_2bit(query_codes)
         if sv_packed is None:
             sv_packed = pack_2bit(sv_codes)
 
+        use_sv_parallel = n_queries <= 16 and n_sv >= 4096
+
         if encoding == "onehot":
             exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
-            preds = _score_onehot_packed_f64(
-                q_packed, sv_packed, coef_f64, exp_lut_h, float(intercept)
-            )
+            if use_sv_parallel:
+                preds = _score_onehot_small_q_f64(
+                    q_packed, sv_packed, coef_f64, exp_lut_h, float(intercept)
+                )
+            else:
+                preds = _score_onehot_packed_f64(
+                    q_packed, sv_packed, coef_f64, exp_lut_h, float(intercept)
+                )
         elif encoding == "r_treatment":
             q_nz = pack_nonzero_mask(q_packed, "r_treatment")
-            if sv_nz is None:
-                sv_nz = pack_nonzero_mask(sv_packed, "r_treatment")
             exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
-            preds = _score_rtreatment_packed_f64(
-                q_packed, q_nz, sv_packed, sv_nz, coef_f64, exp_lut, float(intercept)
-            )
+            if use_sv_parallel:
+                preds = _score_rtreatment_small_q_f64(
+                    q_packed, q_nz, sv_packed, coef_f64, exp_lut, float(intercept)
+                )
+            else:
+                preds = _score_rtreatment_packed_f64(
+                    q_packed, q_nz, sv_packed, coef_f64, exp_lut, float(intercept)
+                )
         else:
             raise ValueError(f"Unsupported encoding: {encoding!r}")
     else:

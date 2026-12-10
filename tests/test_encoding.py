@@ -12,10 +12,12 @@ from harpe_svr.encoding import (
     encode_features,
     encode_uint8,
     extract_sliding_windows,
+    extract_sliding_windows_packed,
     extract_tss_window,
     pack_2bit,
     pack_nonzero_mask,
     reverse_complement,
+    reverse_complement_uint8,
     tss_slice_bounds,
 )
 
@@ -113,7 +115,56 @@ def test_bitpacked_squared_distance_matches_dense_features(encoding: str) -> Non
 
 def test_reverse_complement_and_sliding_windows() -> None:
     assert reverse_complement("ACGTTN") == "NAACGT"
+    assert reverse_complement("RYSWKMBDHVN") == "NBDHVKMWSRY"
     codes, valid, pos = extract_sliding_windows("ACGTNACGTA", window=4, stride=1)
     assert list(pos) == [0, 1, 2, 3, 4, 5, 6]
     assert list(valid) == [True, False, False, False, False, True, True]
     assert decode_uint8(codes[valid]) == ["ACGT", "ACGT", "CGTA"]
+    rc_codes = reverse_complement_uint8(codes)
+    assert decode_uint8(rc_codes[valid]) == ["ACGT", "ACGT", "TACG"]
+    assert np.all(rc_codes[~valid].max(axis=1) == 255)
+
+
+def test_encode_uint8_edge_cases_and_bytes_array() -> None:
+    with pytest.raises(TypeError):
+        encode_uint8("ACGT")  # type: ignore[arg-type]
+
+    # NumPy S (ASCII bytes) array
+    arr_s = np.array([b"ACGT", b"TGCA", b"AAAA"], dtype="S4")
+    codes_s, mask_s = encode_uint8(arr_s)
+    assert decode_uint8(codes_s) == ["ACGT", "TGCA", "AAAA"]
+    assert np.all(mask_s)
+
+    # Non-ASCII characters handled cleanly when allow_ambiguous=True
+    codes_u, mask_u = encode_uint8(["ACGT", "ACéT"], allow_ambiguous=True)
+    assert list(mask_u) == [True, False]
+    assert codes_u[1, 2] == 255
+
+    # Large pack_2bit (exercises Numba path) matches small-array NumPy path
+    rng = np.random.default_rng(9)
+    big = rng.integers(0, 4, size=(200, 19), dtype=np.uint8)
+    packed_big = pack_2bit(big)
+    for idx in (0, 50, 199):
+        assert packed_big[idx] == pack_2bit(big[idx : idx + 1])[0]
+
+
+@pytest.mark.parametrize("window", [10, 19, 32])
+@pytest.mark.parametrize("stride", [1, 3])
+def test_rolling_packed_sliding_windows_exact(window: int, stride: int) -> None:
+    rng = np.random.default_rng(window * 10 + stride)
+    dna_chars = np.array(list("ACGT"))[rng.integers(0, 4, size=120)]
+    dna_chars[40] = "N"
+    dna_chars[77] = "N"
+    dna = "".join(dna_chars)
+
+    codes, valid_ref, pos_ref = extract_sliding_windows(dna, window=window, stride=stride)
+    fwd_ref = pack_2bit(codes)
+    rev_ref = pack_2bit(reverse_complement_uint8(codes))
+
+    fwd_p, rev_p, valid_p, pos_p = extract_sliding_windows_packed(
+        dna, window=window, stride=stride, compute_rev=True
+    )
+    np.testing.assert_array_equal(pos_p, pos_ref)
+    np.testing.assert_array_equal(valid_p, valid_ref)
+    np.testing.assert_array_equal(fwd_p[valid_p], fwd_ref[valid_ref])
+    np.testing.assert_array_equal(rev_p[valid_p], rev_ref[valid_ref])

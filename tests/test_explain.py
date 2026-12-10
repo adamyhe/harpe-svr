@@ -1,0 +1,255 @@
+"""Tests for single-pass exact ISM and GkmExplain/DeepLIFT attribution."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from harpe_svr import (
+    HarpeSVR,
+    baseline_score,
+    cupy_available,
+    dinuc_shuffle,
+    explain,
+    ism,
+)
+from harpe_svr.encoding import decode_uint8
+
+
+def _make_model(
+    seq_len: int,
+    encoding: str,
+    target_transform: str = "none",
+    n_sv: int = 80,
+    seed: int = 123,
+) -> HarpeSVR:
+    rng = np.random.default_rng(seed)
+    return HarpeSVR(
+        sv_codes=rng.integers(0, 4, size=(n_sv, seq_len), dtype=np.uint8),
+        dual_coef=rng.normal(0.0, 0.4, size=n_sv),
+        intercept=0.35,
+        gamma=0.1,
+        encoding=encoding,  # type: ignore[arg-type]
+        seq_length=seq_len,
+        y_center=0.15,
+        y_scale=1.25,
+        target_transform=target_transform,  # type: ignore[arg-type]
+    )
+
+
+def _brute_force_ism(model: HarpeSVR, codes: np.ndarray) -> np.ndarray:
+    n_q, seq_len = codes.shape
+    ref = model.predict(codes, backend="numba", dtype="float64", deduplicate=False)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for p in range(seq_len):
+        for b in range(4):
+            mut = codes.copy()
+            mut[:, p] = b
+            pred = model.predict(mut, backend="numba", dtype="float64", deduplicate=False)
+            out[:, b, p] = pred - ref
+    return out
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("target_transform", ["none", "log1p"])
+def test_ism_matches_bruteforce_all_backends(encoding: str, target_transform: str) -> None:
+    model = _make_model(seq_len=10, encoding=encoding, target_transform=target_transform)
+    rng = np.random.default_rng(7)
+    q_codes = rng.integers(0, 4, size=(12, 10), dtype=np.uint8)
+    q_seqs = decode_uint8(q_codes)
+
+    expected = _brute_force_ism(model, q_codes)
+
+    backends = ["numba"]
+    if cupy_available():
+        backends.append("cupy")
+
+    for b in backends:
+        got = model.ism(q_seqs, backend=b, dtype="float64")  # type: ignore[arg-type]
+        assert got.shape == (12, 4, 10)
+        np.testing.assert_allclose(got, expected, rtol=1e-10, atol=1e-10)
+        # Reference bases must be identically 0.0
+        for i in range(12):
+            for p in range(10):
+                assert got[i, q_codes[i, p], p] == 0.0
+
+    # Top-level helper matches method
+    np.testing.assert_allclose(ism(model, q_seqs), expected, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("target_transform", ["none", "log1p"])
+def test_explain_completeness_zero_mean_and_backends(
+    encoding: str, target_transform: str
+) -> None:
+    model = _make_model(seq_len=12, encoding=encoding, target_transform=target_transform)
+    rng = np.random.default_rng(99)
+    q_codes = rng.integers(0, 4, size=(15, 12), dtype=np.uint8)
+    q_seqs = decode_uint8(q_codes)
+
+    preds = model.predict(q_seqs, backend="numba", dtype="float64", deduplicate=False)
+    base = baseline_score(model, space="output")
+    assert base == model.baseline_score(space="output")
+
+    ref_hyp = model.explain(q_seqs, mode="hypothetical", backend="numba", dtype="float64")
+    ref_imp = model.explain(q_seqs, mode="importance", backend="numba", dtype="float64")
+
+    # 1. Exact completeness: sum of importance scores == f(x) - f_baseline
+    np.testing.assert_allclose(ref_imp.sum(axis=(1, 2)), preds - base, rtol=1e-10, atol=1e-10)
+
+    # 2. Exact zero-mean hypotheticals across A/C/G/T at every position
+    np.testing.assert_allclose(ref_hyp.mean(axis=1), 0.0, atol=1e-12)
+
+    # 3. Importance == hypothetical * onehot(seq)
+    onehot = np.zeros((15, 4, 12), dtype=np.float64)
+    for i in range(15):
+        for p in range(12):
+            onehot[i, q_codes[i, p], p] = 1.0
+    np.testing.assert_allclose(ref_imp, ref_hyp * onehot, rtol=1e-12, atol=1e-12)
+
+    # 4. Cross-backend exact equivalence (CuPy)
+    if cupy_available():
+        cp_hyp = explain(model, q_seqs, mode="hypothetical", backend="cupy")
+        cp_imp = explain(model, q_seqs, mode="importance", backend="cupy")
+        np.testing.assert_allclose(cp_hyp, ref_hyp, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(cp_imp, ref_imp, rtol=1e-11, atol=1e-11)
+
+
+def test_explain_and_ism_long_sequence_fallback() -> None:
+    model = _make_model(seq_len=36, encoding="r_treatment", n_sv=40)
+    rng = np.random.default_rng(5)
+    q = rng.integers(0, 4, size=(3, 36), dtype=np.uint8)
+    imp = model.explain(q, mode="importance")
+    preds = model.predict(q, dtype="float64")
+    np.testing.assert_allclose(imp.sum(axis=(1, 2)), preds - model.baseline_score(), rtol=1e-10, atol=1e-10)
+    deltas = model.ism(q)
+    np.testing.assert_allclose(deltas, _brute_force_ism(model, q), rtol=1e-10, atol=1e-10)
+
+
+def test_dinuc_shuffle_exact_dinucleotide_counts() -> None:
+    seq = "TCGAGCCGAGCAGACGTGC"
+    shufs = dinuc_shuffle(seq, n_shuffles=20, random_state=7)
+    assert isinstance(shufs, list) and len(shufs) == 20
+    # Deterministic with same seed
+    assert shufs == dinuc_shuffle(seq, n_shuffles=20, random_state=7)
+
+    def dinuc_hist(s: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for i in range(len(s) - 1):
+            d = s[i : i + 2]
+            counts[d] = counts.get(d, 0) + 1
+        return counts
+
+    orig_hist = dinuc_hist(seq)
+    for s in shufs:
+        assert len(s) == len(seq)
+        assert s[0] == seq[0] and s[-1] == seq[-1]
+        assert dinuc_hist(s) == orig_hist
+    # Should produce multiple distinct shuffles
+    assert len(set(shufs)) > 5
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("target_transform", ["none", "log1p"])
+def test_explain_concrete_reference_wt_vs_mutant_and_single_mut_equals_ism(
+    encoding: str, target_transform: str
+) -> None:
+    model = _make_model(seq_len=12, encoding=encoding, target_transform=target_transform)
+    wt = "TTATATAAGGGG"
+    # Single-base mutant at pos 3 (A -> G) and multi-base mutant at pos 2, 5, 9
+    mut_single = "TTAGATAAGGGG"
+    mut_multi = "TTCACTAAGAGG"
+    queries = [wt, mut_single, mut_multi]
+
+    preds = model.predict(queries, backend="numba", dtype="float64", deduplicate=False)
+    wt_pred = preds[0]
+
+    imp_nb = model.explain(queries, mode="importance", reference=wt, backend="numba")
+    hyp_nb = model.explain(queries, mode="hypothetical", reference=wt, backend="numba")
+
+    # 1. Exact completeness: sum(imp) == f(query) - f(wt)
+    np.testing.assert_allclose(imp_nb.sum(axis=(1, 2)), preds - wt_pred, rtol=1e-10, atol=1e-10)
+
+    # 2. Query == WT gives identically zero importance everywhere
+    np.testing.assert_allclose(imp_nb[0], 0.0, atol=1e-13)
+
+    # 3. Unmutated positions have identically zero importance
+    for p, (c_q, c_r) in enumerate(zip(mut_multi, wt)):
+        if c_q == c_r:
+            np.testing.assert_allclose(imp_nb[2, :, p], 0.0, atol=1e-13)
+
+    # 4. Single-base mutant importance at the mutated base equals exact ISM delta!
+    ism_wt = model.ism([wt], backend="numba")[0]
+    assert imp_nb[1, 2, 3] == pytest.approx(ism_wt[2, 3], rel=1e-10, abs=1e-10)
+
+    # 5. Cross-backend exactness (CuPy)
+    if cupy_available():
+        np.testing.assert_allclose(
+            model.explain(queries, mode="importance", reference=wt, backend="cupy"),
+            imp_nb,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            model.explain(queries, mode="hypothetical", reference=wt, backend="cupy"),
+            hyp_nb,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("target_transform", ["none", "log1p"])
+def test_explain_dinuc_shuffle_completeness_and_backends(
+    encoding: str, target_transform: str
+) -> None:
+    model = _make_model(seq_len=14, encoding=encoding, target_transform=target_transform)
+    rng = np.random.default_rng(11)
+    q_seqs = decode_uint8(rng.integers(0, 4, size=(5, 14), dtype=np.uint8))
+
+    shufs = dinuc_shuffle(q_seqs, n_shuffles=8, random_state=31)
+    assert isinstance(shufs, list)
+    preds = model.predict(q_seqs, backend="numba", dtype="float64", deduplicate=False)
+    ref_means = np.array(
+        [
+            model.predict(shufs[i], backend="numba", dtype="float64", deduplicate=False).mean()
+            for i in range(len(q_seqs))
+        ]
+    )
+
+    imp_nb = model.explain(
+        q_seqs,
+        mode="importance",
+        reference="dinuc_shuffle",
+        n_shuffles=8,
+        random_state=31,
+        backend="numba",
+    )
+    # Exact completeness: sum(imp) == f(x) - mean(f(dinuc_shuffles))
+    np.testing.assert_allclose(imp_nb.sum(axis=(1, 2)), preds - ref_means, rtol=1e-10, atol=1e-10)
+
+    # Explicit nested reference list matches reference="dinuc_shuffle" bit-for-bit
+    imp_explicit = model.explain(q_seqs, mode="importance", reference=shufs, backend="numba")
+    np.testing.assert_allclose(imp_explicit, imp_nb, rtol=1e-13, atol=1e-13)
+
+    if cupy_available():
+        imp_cp = model.explain(
+            q_seqs,
+            mode="importance",
+            reference="dinuc_shuffle",
+            n_shuffles=8,
+            random_state=31,
+            backend="cupy",
+        )
+        np.testing.assert_allclose(imp_cp, imp_nb, rtol=1e-11, atol=1e-11)
+
+
+def test_explain_concrete_reference_long_sequence_fallback() -> None:
+    model = _make_model(seq_len=36, encoding="onehot", target_transform="log1p", n_sv=40)
+    rng = np.random.default_rng(13)
+    q = rng.integers(0, 4, size=(2, 36), dtype=np.uint8)
+    r = rng.integers(0, 4, size=(2, 36), dtype=np.uint8)
+    imp = model.explain(q, mode="importance", reference=r)
+    pq = model.predict(q, dtype="float64")
+    pr = model.predict(r, dtype="float64")
+    np.testing.assert_allclose(imp.sum(axis=(1, 2)), pq - pr, rtol=1e-10, atol=1e-10)

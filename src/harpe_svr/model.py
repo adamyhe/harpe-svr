@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -11,22 +11,21 @@ import numpy as np
 
 from harpe_svr.backends import (
     cupy_available,
-    numba_available,
     predict_cupy,
     predict_numba,
-    predict_numpy,
 )
 from harpe_svr.encoding import (
     encode_uint8,
     extract_sliding_windows,
+    extract_sliding_windows_packed,
     extract_tss_window,
     pack_2bit,
-    pack_nonzero_mask,
-    reverse_complement,
+    reverse_complement_uint8,
 )
 from harpe_svr.registry import EncodingType
 
-BackendName = Literal["auto", "numpy", "numba", "cupy", "lut"]
+BackendName = Literal["auto", "numba", "cupy", "lut"]
+TargetTransform = Literal["none", "log1p"]
 
 
 @dataclass
@@ -46,6 +45,7 @@ class HarpeSVR:
     seq_length: int
     y_center: float = 0.0
     y_scale: float = 1.0
+    target_transform: TargetTransform = "none"
     tss_start: int | None = None
     tss_end: int | None = None
     name: str = "custom"
@@ -53,8 +53,7 @@ class HarpeSVR:
 
     # Lazily cached derived arrays (not serialized unless LUT is explicitly saved)
     _sv_packed: np.ndarray | None = field(default=None, init=False, repr=False)
-    _sv_nz: np.ndarray | None = field(default=None, init=False, repr=False)
-    _gpu_cache: dict[tuple[str, str], tuple] = field(default_factory=dict, init=False, repr=False)
+    _gpu_cache: dict[tuple[Any, ...], tuple] = field(default_factory=dict, init=False, repr=False)
     _lut: np.ndarray | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -72,6 +71,8 @@ class HarpeSVR:
             )
         if self.encoding not in ("onehot", "r_treatment"):
             raise ValueError(f"Unsupported encoding: {self.encoding!r}")
+        if self.target_transform not in ("none", "log1p"):
+            raise ValueError(f"Unsupported target_transform: {self.target_transform!r}")
         self.intercept = float(self.intercept)
         self.gamma = float(self.gamma)
         self.y_center = float(self.y_center)
@@ -87,20 +88,16 @@ class HarpeSVR:
         """Return True if an exhaustive 4^L exact lookup table is loaded."""
         return self._lut is not None
 
-    def _ensure_packed(self) -> tuple[np.ndarray, np.ndarray | None]:
+    def _ensure_packed(self) -> np.ndarray:
         if self._sv_packed is None:
             self._sv_packed = pack_2bit(self.sv_codes)
-        if self.encoding == "r_treatment" and self._sv_nz is None:
-            self._sv_nz = pack_nonzero_mask(self._sv_packed, "r_treatment")
-        return self._sv_packed, self._sv_nz
+        return self._sv_packed
 
     def _resolve_backend(self, backend: BackendName) -> str:
         if backend == "auto":
             if self._lut is not None:
                 return "lut"
-            if numba_available():
-                return "numba"
-            return "numpy"
+            return "numba"
         if backend == "lut" and self._lut is None:
             raise RuntimeError(
                 "backend='lut' requested, but no lookup table has been built. "
@@ -111,9 +108,7 @@ class HarpeSVR:
                 "backend='cupy' requested, but CuPy / CUDA GPU is unavailable. "
                 "Install with `pip install harpe-svr[gpu]` on a CUDA-capable machine."
             )
-        if backend == "numba" and not numba_available():
-            raise RuntimeError("backend='numba' requested, but Numba is not installed.")
-        if backend not in ("numpy", "numba", "cupy", "lut"):
+        if backend not in ("numba", "cupy", "lut"):
             raise ValueError(f"Unknown backend: {backend!r}")
         return backend
 
@@ -135,7 +130,7 @@ class HarpeSVR:
         sequences : Sequence[str] | np.ndarray
             Iterable of DNA strings of length ``self.seq_length``, or a pre-encoded
             ``uint8[N, L]`` array.
-        backend : {"auto", "numpy", "numba", "cupy", "lut"}
+        backend : {"auto", "numba", "cupy", "lut"}
             Execution backend. ``"auto"`` uses an exhaustive LUT if built, otherwise
             parallel Numba (falling back to NumPy).
         dtype : np.dtype | str
@@ -173,16 +168,26 @@ class HarpeSVR:
         else:
             if deduplicate and self.seq_length <= 32 and valid_codes.shape[0] > 1:
                 packed_q = pack_2bit(valid_codes)
-                _, first_idx, inv_idx = np.unique(
+                uniq_packed, first_idx, inv_idx = np.unique(
                     packed_q, return_index=True, return_inverse=True
                 )
                 if first_idx.shape[0] < valid_codes.shape[0]:
                     uniq_scores = self._predict_core(
-                        valid_codes[first_idx], resolved, out_dtype, batch_size
+                        valid_codes[first_idx],
+                        resolved,
+                        out_dtype,
+                        batch_size,
+                        q_packed=uniq_packed,
                     )
                     valid_scores = uniq_scores[inv_idx]
                 else:
-                    valid_scores = self._predict_core(valid_codes, resolved, out_dtype, batch_size)
+                    valid_scores = self._predict_core(
+                        valid_codes,
+                        resolved,
+                        out_dtype,
+                        batch_size,
+                        q_packed=packed_q,
+                    )
             else:
                 valid_scores = self._predict_core(valid_codes, resolved, out_dtype, batch_size)
 
@@ -202,12 +207,16 @@ class HarpeSVR:
         backend: str,
         dtype: np.dtype,
         batch_size: int | None,
+        *,
+        q_packed: np.ndarray | None = None,
+        apply_transform: bool = True,
     ) -> np.ndarray:
+        compute_dtype = (
+            np.dtype(np.float64) if (apply_transform and self.target_transform != "none") else dtype
+        )
         if backend == "numba":
-            sv_packed, sv_nz = (
-                self._ensure_packed() if self.seq_length <= 32 else (None, None)
-            )
-            return predict_numba(
+            sv_packed = self._ensure_packed() if self.seq_length <= 32 else None
+            preds = predict_numba(
                 codes,
                 self.sv_codes,
                 self.dual_coef,
@@ -216,16 +225,16 @@ class HarpeSVR:
                 self.encoding,
                 y_center=self.y_center,
                 y_scale=self.y_scale,
-                dtype=dtype,
+                dtype=compute_dtype,
                 sv_packed=sv_packed,
-                sv_nz=sv_nz,
+                q_packed=q_packed,
             )
-        if backend == "cupy":
-            sv_packed, sv_nz = self._ensure_packed()
+        elif backend == "cupy":
+            sv_packed = self._ensure_packed()
             kwargs: dict[str, Any] = {}
             if batch_size is not None:
                 kwargs["batch_size"] = batch_size
-            return predict_cupy(
+            preds = predict_cupy(
                 codes,
                 self.sv_codes,
                 self.dual_coef,
@@ -234,29 +243,144 @@ class HarpeSVR:
                 self.encoding,
                 y_center=self.y_center,
                 y_scale=self.y_scale,
-                dtype=dtype,
+                dtype=compute_dtype,
                 sv_packed=sv_packed,
-                sv_nz=sv_nz,
+                q_packed=q_packed,
                 gpu_cache=self._gpu_cache,
                 **kwargs,
             )
-        if backend == "numpy":
-            kwargs = {}
-            if batch_size is not None:
-                kwargs["batch_size"] = batch_size
-            return predict_numpy(
-                codes,
-                self.sv_codes,
-                self.dual_coef,
-                self.intercept,
-                self.gamma,
-                self.encoding,
-                y_center=self.y_center,
-                y_scale=self.y_scale,
-                dtype=dtype,
-                **kwargs,
+        else:
+            raise ValueError(f"Unsupported backend: {backend!r}")
+
+        if apply_transform and self.target_transform == "log1p":
+            preds = np.expm1(preds).astype(dtype, copy=False)
+        return preds
+
+    def _score_packed_array(
+        self,
+        packed: np.ndarray,
+        valid_mask: np.ndarray,
+        resolved: str,
+        out_dtype: np.dtype,
+        deduplicate: bool,
+    ) -> np.ndarray:
+        """Score a pre-packed ``uint64[M]`` array directly (zero 2D code materialization)."""
+        n_total = packed.shape[0]
+        if n_total == 0:
+            return np.empty((0,), dtype=out_dtype)
+        all_valid = bool(np.all(valid_mask))
+        valid_packed = packed if all_valid else packed[valid_mask]
+        if valid_packed.shape[0] == 0:
+            return np.full(n_total, np.nan, dtype=out_dtype)
+
+        if resolved == "lut":
+            valid_scores = self._lut[valid_packed].astype(out_dtype, copy=False)  # type: ignore[index]
+        elif deduplicate and valid_packed.shape[0] > 1:
+            uniq_packed, first_idx, inv_idx = np.unique(
+                valid_packed, return_index=True, return_inverse=True
             )
-        raise ValueError(f"Unsupported backend: {backend!r}")
+            if first_idx.shape[0] < valid_packed.shape[0]:
+                dummy = np.empty((uniq_packed.shape[0], self.seq_length), dtype=np.uint8)
+                uniq_scores = self._predict_core(
+                    dummy, resolved, out_dtype, batch_size=None, q_packed=uniq_packed
+                )
+                valid_scores = uniq_scores[inv_idx]
+            else:
+                dummy = np.empty((valid_packed.shape[0], self.seq_length), dtype=np.uint8)
+                valid_scores = self._predict_core(
+                    dummy, resolved, out_dtype, batch_size=None, q_packed=valid_packed
+                )
+        else:
+            dummy = np.empty((valid_packed.shape[0], self.seq_length), dtype=np.uint8)
+            valid_scores = self._predict_core(
+                dummy, resolved, out_dtype, batch_size=None, q_packed=valid_packed
+            )
+
+        if all_valid:
+            return valid_scores
+        out = np.full(n_total, np.nan, dtype=out_dtype)
+        out[valid_mask] = valid_scores
+        return out
+
+    def iter_scan(
+        self,
+        sequence: str,
+        *,
+        stride: int = 1,
+        strand: Literal["+", "-", "both"] = "+",
+        backend: BackendName = "auto",
+        dtype: str | np.dtype | type = np.float32,
+        deduplicate: bool = True,
+        chunk_size: int = 500_000,
+    ) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
+        """Stream sliding-window scores in bounded-memory chunks of ``chunk_size`` windows.
+
+        Yields ``(strand_label, positions, scores)`` tuples where ``positions`` are 0-based
+        forward-strand window start coordinates and windows containing ambiguous bases
+        receive ``NaN``. Peak working memory is bounded by ``chunk_size`` regardless of
+        chromosome length (for both ``seq_length <= 32`` and ``seq_length > 32``).
+        """
+        if strand not in ("+", "-", "both"):
+            raise ValueError(f"strand must be '+', '-', or 'both', got {strand!r}.")
+        if stride <= 0:
+            raise ValueError("stride must be a positive integer.")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
+
+        out_dtype = np.dtype(dtype)
+        resolved = self._resolve_backend(backend)
+        n = len(sequence)
+        if n < self.seq_length:
+            return
+
+        total_windows = (n - self.seq_length) // stride + 1
+        need_fwd = strand in ("+", "both")
+        need_rev = strand in ("-", "both")
+
+        for w_start in range(0, total_windows, chunk_size):
+            w_end = min(w_start + chunk_size, total_windows)
+            seq_start = w_start * stride
+            seq_end = (w_end - 1) * stride + self.seq_length
+            chunk_seq = sequence[seq_start:seq_end]
+            chunk_pos = np.arange(seq_start, seq_end - self.seq_length + 1, stride, dtype=np.int64)
+
+            if self.seq_length <= 32:
+                fwd_p, rev_p, valid_m, _ = extract_sliding_windows_packed(
+                    chunk_seq,
+                    window=self.seq_length,
+                    stride=stride,
+                    compute_rev=need_rev,
+                )
+                if need_fwd:
+                    sc_f = self._score_packed_array(fwd_p, valid_m, resolved, out_dtype, deduplicate)
+                    yield "+", chunk_pos, sc_f
+                if need_rev:
+                    sc_r = self._score_packed_array(rev_p, valid_m, resolved, out_dtype, deduplicate)
+                    yield "-", chunk_pos, sc_r
+            else:
+                codes, valid_m, _ = extract_sliding_windows(
+                    chunk_seq, window=self.seq_length, stride=stride, allow_ambiguous=True
+                )
+                if need_fwd:
+                    sc_f = self.predict(
+                        codes,
+                        backend=resolved,  # type: ignore[arg-type]
+                        dtype=out_dtype,
+                        allow_ambiguous=True,
+                        deduplicate=deduplicate,
+                    )
+                    sc_f[~valid_m] = np.nan
+                    yield "+", chunk_pos, sc_f
+                if need_rev:
+                    sc_r = self.predict(
+                        reverse_complement_uint8(codes),
+                        backend=resolved,  # type: ignore[arg-type]
+                        dtype=out_dtype,
+                        allow_ambiguous=True,
+                        deduplicate=deduplicate,
+                    )
+                    sc_r[~valid_m] = np.nan
+                    yield "-", chunk_pos, sc_r
 
     def scan(
         self,
@@ -267,47 +391,68 @@ class HarpeSVR:
         backend: BackendName = "auto",
         dtype: str | np.dtype | type = np.float32,
         deduplicate: bool = True,
+        chunk_size: int = 500_000,
     ) -> dict[str, tuple[np.ndarray, np.ndarray]] | tuple[np.ndarray, np.ndarray]:
         """Score sliding windows of length ``self.seq_length`` across a DNA sequence.
 
         Windows containing ambiguous bases (e.g. ``N``) receive ``NaN``.
         When ``strand="both"``, returns ``{"+": (pos, scores), "-": (pos, scores)}``
-        where ``"-"`` scores are aligned to the 0-based forward-strand window start.
+        where ``"-"`` scores are aligned to the exact same 0-based forward-strand
+        window start positions for any ``stride``.
+
+        For whole-chromosome scanning with bounded host RAM, use :meth:`iter_scan`.
         """
         if strand not in ("+", "-", "both"):
             raise ValueError(f"strand must be '+', '-', or 'both', got {strand!r}.")
+        if stride <= 0:
+            raise ValueError("stride must be a positive integer.")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
 
-        def _scan_one(seq_str: str) -> tuple[np.ndarray, np.ndarray]:
-            codes, valid_mask, positions = extract_sliding_windows(
-                seq_str, window=self.seq_length, stride=stride, allow_ambiguous=True
-            )
-            if codes.shape[0] == 0:
-                return positions, np.empty((0,), dtype=np.dtype(dtype))
-            scores = self.predict(
-                codes,
-                backend=backend,
-                dtype=dtype,
-                allow_ambiguous=True,
-                deduplicate=deduplicate,
-            )
-            scores[~valid_mask] = np.nan
-            return positions, scores
+        out_dtype = np.dtype(dtype)
+        n = len(sequence)
+        if n < self.seq_length:
+            self._resolve_backend(backend)
+            empty_pos = np.empty((0,), dtype=np.int64)
+            empty_sc = np.empty((0,), dtype=out_dtype)
+            if strand == "both":
+                return {"+": (empty_pos, empty_sc), "-": (empty_pos.copy(), empty_sc.copy())}
+            return empty_pos, empty_sc
+
+        total_windows = (n - self.seq_length) // stride + 1
+        positions = np.arange(0, n - self.seq_length + 1, stride, dtype=np.int64)
+        sc_fwd = np.empty(total_windows, dtype=out_dtype) if strand in ("+", "both") else None
+        sc_rev = np.empty(total_windows, dtype=out_dtype) if strand in ("-", "both") else None
+
+        pos_f = 0
+        pos_r = 0
+        for st, _, chunk_scores in self.iter_scan(
+            sequence,
+            stride=stride,
+            strand=strand,
+            backend=backend,
+            dtype=out_dtype,
+            deduplicate=deduplicate,
+            chunk_size=chunk_size,
+        ):
+            m = chunk_scores.shape[0]
+            if st == "+":
+                assert sc_fwd is not None
+                sc_fwd[pos_f : pos_f + m] = chunk_scores
+                pos_f += m
+            else:
+                assert sc_rev is not None
+                sc_rev[pos_r : pos_r + m] = chunk_scores
+                pos_r += m
 
         if strand == "+":
-            return _scan_one(sequence)
+            assert sc_fwd is not None
+            return positions, sc_fwd
         if strand == "-":
-            rc_seq = reverse_complement(sequence)
-            pos_rc, scores_rc = _scan_one(rc_seq)
-            n = len(sequence)
-            # Forward-strand 0-based start of each reverse-complement window
-            fwd_pos = (n - self.seq_length - pos_rc)[::-1]
-            return fwd_pos, scores_rc[::-1]
-        pos_fwd, sc_fwd = _scan_one(sequence)
-        rc_seq = reverse_complement(sequence)
-        pos_rc, sc_rc = _scan_one(rc_seq)
-        n = len(sequence)
-        fwd_pos_rc = (n - self.seq_length - pos_rc)[::-1]
-        return {"+": (pos_fwd, sc_fwd), "-": (fwd_pos_rc, sc_rc[::-1])}
+            assert sc_rev is not None
+            return positions, sc_rev
+        assert sc_fwd is not None and sc_rev is not None
+        return {"+": (positions, sc_fwd), "-": (positions.copy(), sc_rev)}
 
     def build_lut(
         self,
@@ -333,15 +478,16 @@ class HarpeSVR:
         # Temporarily bypass any existing LUT during build
         compute_backend = backend
         if compute_backend in ("auto", "lut"):
-            compute_backend = "cupy" if cupy_available() else ("numba" if numba_available() else "numpy")
+            compute_backend = "cupy" if cupy_available() else "numba"
 
         lut = np.empty(total, dtype=out_dtype)
-        shifts = (2 * np.arange(self.seq_length, dtype=np.uint64))[None, :]
         for start in range(0, total, chunk_size):
             end = min(start + chunk_size, total)
-            idx = np.arange(start, end, dtype=np.uint64)[:, None]
-            codes = ((idx >> shifts) & np.uint64(3)).astype(np.uint8)
-            lut[start:end] = self._predict_core(codes, compute_backend, out_dtype, batch_size=None)
+            idx = np.arange(start, end, dtype=np.uint64)
+            dummy_codes = np.empty((end - start, self.seq_length), dtype=np.uint8)
+            lut[start:end] = self._predict_core(
+                dummy_codes, compute_backend, out_dtype, batch_size=None, q_packed=idx
+            )
 
         self._lut = lut
         return lut
@@ -349,6 +495,62 @@ class HarpeSVR:
     def clear_lut(self) -> None:
         """Release the cached exhaustive lookup table from memory."""
         self._lut = None
+
+    def baseline_score(self, *, space: Literal["output", "linear"] = "output") -> float:
+        """Return the exact uniform-sequence baseline score used by :meth:`explain`."""
+        from harpe_svr.explain import baseline_score
+
+        return baseline_score(self, space=space)
+
+    def ism(
+        self,
+        sequences: Sequence[str] | np.ndarray,
+        *,
+        backend: BackendName = "auto",
+        space: Literal["output", "linear"] = "output",
+        dtype: str | np.dtype | type = np.float64,
+    ) -> np.ndarray:
+        """Compute exact single-base In-Silico Mutagenesis deltas ``[N, 4, L]`` in one pass."""
+        from harpe_svr.explain import ism
+
+        return ism(self, sequences, backend=backend, space=space, dtype=dtype)
+
+    def explain(
+        self,
+        sequences: Sequence[str] | np.ndarray,
+        *,
+        mode: Literal["importance", "hypothetical"] = "importance",
+        reference: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None = "uniform",
+        n_shuffles: int = 10,
+        random_state: int = 42,
+        backend: BackendName = "auto",
+        space: Literal["output", "linear"] = "output",
+        dtype: str | np.dtype | type = np.float64,
+    ) -> np.ndarray:
+        """Compute exact GkmExplain/DeepLIFT base attributions ``[N, 4, L]`` in one pass.
+
+        Parameters
+        ----------
+        reference : "uniform" | "dinuc_shuffle" | str | Sequence[str] | ndarray | None
+            Baseline to attribute against: ``"uniform"`` (default, exact analytical
+            uniform-base expectation), ``"dinuc_shuffle"`` (average over ``n_shuffles``
+            exact Altschul–Erickson dinucleotide shuffles per sequence), a single DNA
+            reference string broadcast to all queries (e.g., WT vs. mutants), or paired /
+            per-query reference sequences.
+        """
+        from harpe_svr.explain import explain
+
+        return explain(
+            self,
+            sequences,
+            mode=mode,
+            reference=reference,
+            n_shuffles=n_shuffles,
+            random_state=random_state,
+            backend=backend,
+            space=space,
+            dtype=dtype,
+        )
 
     def save(self, path: str | Path, *, include_lut: bool = False) -> Path:
         """Save this model to a portable compressed ``.npz`` archive."""
@@ -385,11 +587,19 @@ def score_promoters(
     Each model slices its own TSS-relative coordinate window ``[tss_start, tss_end]``
     around ``tss_offset`` (the 0-based index of the ``+1`` TSS in each string).
     """
+    promoter_list = list(promoters)
     model_map: dict[str, HarpeSVR]
     if isinstance(models, Mapping):
         model_map = dict(models)
     else:
-        model_map = {m.name: m for m in models}
+        model_map = {}
+        for m in models:
+            if m.name in model_map:
+                raise ValueError(
+                    f"Duplicate model name {m.name!r} in models sequence; "
+                    "pass a mapping {label: model} instead."
+                )
+            model_map[m.name] = m
 
     results: dict[str, np.ndarray] = {}
     for label, model in model_map.items():
@@ -400,7 +610,7 @@ def score_promoters(
             )
         windows = [
             extract_tss_window(seq, model.tss_start, model.tss_end, tss_offset)
-            for seq in promoters
+            for seq in promoter_list
         ]
         results[label] = model.predict(
             windows,
