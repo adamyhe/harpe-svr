@@ -9,9 +9,10 @@ from numba.extending import intrinsic
 
 from harpe_svr.encoding import (
     build_exp_lut,
-    build_pos_dist_table,
     pack_2bit,
+    pack_2bit_multi,
     pack_nonzero_mask,
+    pack_nonzero_mask_multi,
 )
 from harpe_svr.registry import EncodingType
 
@@ -267,24 +268,58 @@ def _score_rtreatment_small_q_f64(
 
 
 @njit(parallel=True, cache=True)
-def _score_general_uint8_f64(
-    q_codes: np.ndarray,
-    sv_codes: np.ndarray,
+def _score_onehot_multi_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
     dual_coef: np.ndarray,
-    pos_dist: np.ndarray,
+    exp_lut_h: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """Multi-word 2-bit POPCNT scorer for onehot models with any sequence length (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    out = np.empty(n_q, dtype=np.float64)
+    for j in prange(n_q):
+        acc = intercept
+        for i in range(n_sv):
+            h = 0
+            for w in range(n_words):
+                d = q_packed[j, w] ^ sv_packed[i, w]
+                h += _ctpop_u64((d | (d >> one)) & mask_even)
+            acc += dual_coef[i] * exp_lut_h[h]
+        out[j] = acc
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _score_rtreatment_multi_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
     exp_lut: np.ndarray,
     intercept: float,
 ) -> np.ndarray:
-    """Exact parallel Numba scorer for L > 32 using uint8 codes + pos_dist + exp_lut."""
-    n_q, seq_len = q_codes.shape
-    n_sv = sv_codes.shape[0]
+    """Multi-word 2-bit POPCNT scorer for r_treatment models with any sequence length (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
     out = np.empty(n_q, dtype=np.float64)
     for j in prange(n_q):
         acc = intercept
         for i in range(n_sv):
             d2 = 0
-            for p in range(seq_len):
-                d2 += pos_dist[p, q_codes[j, p], sv_codes[i, p]]
+            for w in range(n_words):
+                sv = sv_packed[i, w]
+                sn = (sv | (sv >> one)) & mask_even
+                if w == 0:
+                    sn |= one
+                d = q_packed[j, w] ^ sv
+                m = (d | (d >> one)) & mask_even
+                d2 += _ctpop_u64(m | ((m & q_nz[j, w] & sn) << one))
             acc += dual_coef[i] * exp_lut[d2]
         out[j] = acc
     return out
@@ -334,21 +369,51 @@ def _rbf_gram_rtreatment_packed_f64(
 
 
 @njit(parallel=True, cache=True)
-def _rbf_gram_general_uint8_f64(
-    a_codes: np.ndarray,
-    b_codes: np.ndarray,
-    pos_dist: np.ndarray,
+def _rbf_gram_onehot_multi_f64(
+    a_packed: np.ndarray,
+    b_packed: np.ndarray,
+    exp_lut_h: np.ndarray,
+) -> np.ndarray:
+    """Multi-word 2-bit POPCNT RBF Gram matrix for onehot (L > 32)."""
+    n_a, n_words = a_packed.shape
+    n_b = b_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    out = np.empty((n_a, n_b), dtype=np.float64)
+    for i in prange(n_a):
+        for j in range(n_b):
+            h = 0
+            for w in range(n_words):
+                d = a_packed[i, w] ^ b_packed[j, w]
+                h += _ctpop_u64((d | (d >> one)) & mask_even)
+            out[i, j] = exp_lut_h[h]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _rbf_gram_rtreatment_multi_f64(
+    a_packed: np.ndarray,
+    a_nz: np.ndarray,
+    b_packed: np.ndarray,
     exp_lut: np.ndarray,
 ) -> np.ndarray:
-    """Exact parallel Numba RBF Gram matrix for any sequence length (L > 32)."""
-    n_a, seq_len = a_codes.shape
-    n_b = b_codes.shape[0]
+    """Multi-word 2-bit POPCNT RBF Gram matrix for r_treatment (L > 32)."""
+    n_a, n_words = a_packed.shape
+    n_b = b_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
     out = np.empty((n_a, n_b), dtype=np.float64)
     for i in prange(n_a):
         for j in range(n_b):
             d2 = 0
-            for p in range(seq_len):
-                d2 += pos_dist[p, a_codes[i, p], b_codes[j, p]]
+            for w in range(n_words):
+                bj = b_packed[j, w]
+                bn = (bj | (bj >> one)) & mask_even
+                if w == 0:
+                    bn |= one
+                d = a_packed[i, w] ^ bj
+                m = (d | (d >> one)) & mask_even
+                d2 += _ctpop_u64(m | ((m & a_nz[i, w] & bn) << one))
             out[i, j] = exp_lut[d2]
     return out
 
@@ -364,26 +429,31 @@ def rbf_gram_numba(
 ) -> np.ndarray:
     """Compute exact RBF kernel matrix ``K[len(a), len(b)]`` via Numba POPCNT/LUT kernels."""
     seq_len = a_codes.shape[1]
-    if seq_len > 32:
-        pos_dist = build_pos_dist_table(seq_len, encoding)
-        exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
-        return _rbf_gram_general_uint8_f64(
-            np.ascontiguousarray(a_codes, dtype=np.uint8),
-            np.ascontiguousarray(b_codes, dtype=np.uint8),
-            pos_dist,
-            exp_lut,
-        )
+    if seq_len <= 32:
+        if a_packed is None:
+            a_packed = pack_2bit(a_codes)
+        if b_packed is None:
+            b_packed = pack_2bit(b_codes)
+        if encoding == "onehot":
+            exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
+            return _rbf_gram_onehot_packed_f64(a_packed, b_packed, exp_lut_h)
+        if encoding == "r_treatment":
+            a_nz = pack_nonzero_mask(a_packed, "r_treatment")
+            exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
+            return _rbf_gram_rtreatment_packed_f64(a_packed, a_nz, b_packed, exp_lut)
+        raise ValueError(f"Unsupported encoding: {encoding!r}")
+
     if a_packed is None:
-        a_packed = pack_2bit(a_codes)
+        a_packed = pack_2bit_multi(a_codes)
     if b_packed is None:
-        b_packed = pack_2bit(b_codes)
+        b_packed = pack_2bit_multi(b_codes)
     if encoding == "onehot":
         exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
-        return _rbf_gram_onehot_packed_f64(a_packed, b_packed, exp_lut_h)
+        return _rbf_gram_onehot_multi_f64(a_packed, b_packed, exp_lut_h)
     if encoding == "r_treatment":
-        a_nz = pack_nonzero_mask(a_packed, "r_treatment")
+        a_nz = pack_nonzero_mask_multi(a_packed, "r_treatment")
         exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
-        return _rbf_gram_rtreatment_packed_f64(a_packed, a_nz, b_packed, exp_lut)
+        return _rbf_gram_rtreatment_multi_f64(a_packed, a_nz, b_packed, exp_lut)
     raise ValueError(f"Unsupported encoding: {encoding!r}")
 
 
@@ -448,16 +518,19 @@ def predict_numba(
         else:
             raise ValueError(f"Unsupported encoding: {encoding!r}")
     else:
-        pos_dist = build_pos_dist_table(seq_len, encoding)
-        exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
-        preds = _score_general_uint8_f64(
-            np.ascontiguousarray(query_codes, dtype=np.uint8),
-            np.ascontiguousarray(sv_codes, dtype=np.uint8),
-            coef_f64,
-            pos_dist,
-            exp_lut,
-            float(intercept),
-        )
+        q_m = pack_2bit_multi(query_codes) if q_packed is None else q_packed
+        sv_m = pack_2bit_multi(sv_codes) if sv_packed is None else sv_packed
+        if encoding == "onehot":
+            exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
+            preds = _score_onehot_multi_f64(q_m, sv_m, coef_f64, exp_lut_h, float(intercept))
+        elif encoding == "r_treatment":
+            q_nz_m = pack_nonzero_mask_multi(q_m, "r_treatment")
+            exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
+            preds = _score_rtreatment_multi_f64(
+                q_m, q_nz_m, sv_m, coef_f64, exp_lut, float(intercept)
+            )
+        else:
+            raise ValueError(f"Unsupported encoding: {encoding!r}")
 
     if y_scale != 1.0 or y_center != 0.0:
         preds = preds * float(y_scale) + float(y_center)

@@ -8,7 +8,13 @@ from pathlib import Path
 
 import numpy as np
 
-from harpe_svr.encoding import build_exp_lut, pack_2bit, pack_nonzero_mask
+from harpe_svr.encoding import (
+    build_exp_lut,
+    pack_2bit,
+    pack_2bit_multi,
+    pack_nonzero_mask,
+    pack_nonzero_mask_multi,
+)
 from harpe_svr.registry import EncodingType
 
 if "CUPY_CACHE_DIR" not in os.environ:
@@ -448,15 +454,243 @@ extern "C" __global__ void harpe_gram_rtreatment_f64(
         out[(size_t)row * (size_t)n_b + (size_t)col] = s_lut[d2];
     }
 }
+
+extern "C" __global__ void harpe_onehot_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ sv_packed,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ exp_lut_h,
+    const int n_q,
+    const int n_sv,
+    const int n_words,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ double s_coef[TILE_SIZE];
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    double acc = intercept;
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) s_coef[threadIdx.x] = dual_coef[idx];
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            for (int k = 0; k < limit; ++k) {
+                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
+                int h = 0;
+                for (int w = 0; w < n_words; ++w) {
+                    unsigned long long d = q_row[w] ^ sv_row[w];
+                    h += __popcll((d | (d >> 1)) & MASK_EVEN);
+                }
+                acc += s_coef[k] * exp_lut_h[h];
+            }
+        }
+        __syncthreads();
+    }
+    if (j < n_q) out[j] = acc;
+}
+
+extern "C" __global__ void harpe_rtreatment_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ q_nz,
+    const unsigned long long* __restrict__ sv_packed,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ exp_lut,
+    const int n_q,
+    const int n_sv,
+    const int n_words,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ double s_coef[TILE_SIZE];
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    double acc = intercept;
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* qn_row = (j < n_q) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) s_coef[threadIdx.x] = dual_coef[idx];
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            for (int k = 0; k < limit; ++k) {
+                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
+                int d2 = 0;
+                for (int w = 0; w < n_words; ++w) {
+                    unsigned long long sv = sv_row[w];
+                    unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                    if (w == 0) sn |= 1ULL;
+                    unsigned long long d = q_row[w] ^ sv;
+                    unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                    d2 += __popcll(mm | ((mm & qn_row[w] & sn) << 1));
+                }
+                acc += s_coef[k] * exp_lut[d2];
+            }
+        }
+        __syncthreads();
+    }
+    if (j < n_q) out[j] = acc;
+}
+
+extern "C" __global__ void harpe_onehot_multi_df32(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ sv_packed,
+    const float* __restrict__ coef_hi,
+    const float* __restrict__ coef_lo,
+    const float* __restrict__ lut_hi,
+    const float* __restrict__ lut_lo,
+    const int n_q,
+    const int n_sv,
+    const int n_words,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ float s_chi[TILE_SIZE];
+    __shared__ float s_clo[TILE_SIZE];
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    float acc_hi = 0.0f, acc_lo = 0.0f;
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) {
+            s_chi[threadIdx.x] = coef_hi[idx];
+            s_clo[threadIdx.x] = coef_lo[idx];
+        }
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            for (int k = 0; k < limit; ++k) {
+                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
+                int h = 0;
+                for (int w = 0; w < n_words; ++w) {
+                    unsigned long long d = q_row[w] ^ sv_row[w];
+                    h += __popcll((d | (d >> 1)) & MASK_EVEN);
+                }
+                df_fma_acc(acc_hi, acc_lo, s_chi[k], s_clo[k], lut_hi[h], lut_lo[h]);
+            }
+        }
+        __syncthreads();
+    }
+    if (j < n_q) out[j] = intercept + (double)acc_hi + (double)acc_lo;
+}
+
+extern "C" __global__ void harpe_rtreatment_multi_df32(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ q_nz,
+    const unsigned long long* __restrict__ sv_packed,
+    const float* __restrict__ coef_hi,
+    const float* __restrict__ coef_lo,
+    const float* __restrict__ lut_hi,
+    const float* __restrict__ lut_lo,
+    const int n_q,
+    const int n_sv,
+    const int n_words,
+    const double intercept,
+    double* __restrict__ out
+) {
+    __shared__ float s_chi[TILE_SIZE];
+    __shared__ float s_clo[TILE_SIZE];
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    float acc_hi = 0.0f, acc_lo = 0.0f;
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* qn_row = (j < n_q) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
+
+    for (int tile = 0; tile < n_sv; tile += TILE_SIZE) {
+        int idx = tile + threadIdx.x;
+        if (idx < n_sv) {
+            s_chi[threadIdx.x] = coef_hi[idx];
+            s_clo[threadIdx.x] = coef_lo[idx];
+        }
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (n_sv - tile < TILE_SIZE) ? (n_sv - tile) : TILE_SIZE;
+            for (int k = 0; k < limit; ++k) {
+                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
+                int d2 = 0;
+                for (int w = 0; w < n_words; ++w) {
+                    unsigned long long sv = sv_row[w];
+                    unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                    if (w == 0) sn |= 1ULL;
+                    unsigned long long d = q_row[w] ^ sv;
+                    unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                    d2 += __popcll(mm | ((mm & qn_row[w] & sn) << 1));
+                }
+                df_fma_acc(acc_hi, acc_lo, s_chi[k], s_clo[k], lut_hi[d2], lut_lo[d2]);
+            }
+        }
+        __syncthreads();
+    }
+    if (j < n_q) out[j] = intercept + (double)acc_hi + (double)acc_lo;
+}
+
+extern "C" __global__ void harpe_gram_onehot_multi_f64(
+    const unsigned long long* __restrict__ a_packed,
+    const unsigned long long* __restrict__ b_packed,
+    const double* __restrict__ exp_lut_h,
+    const int n_a,
+    const int n_b,
+    const int n_words,
+    double* __restrict__ out
+) {
+    int col = blockIdx.x * GRAM_TILE + threadIdx.x;
+    int row = blockIdx.y * GRAM_TILE + threadIdx.y;
+    if (row < n_a && col < n_b) {
+        const unsigned long long* a_row = a_packed + (size_t)row * (size_t)n_words;
+        const unsigned long long* b_row = b_packed + (size_t)col * (size_t)n_words;
+        int h = 0;
+        for (int w = 0; w < n_words; ++w) {
+            unsigned long long d = a_row[w] ^ b_row[w];
+            h += __popcll((d | (d >> 1)) & MASK_EVEN);
+        }
+        out[(size_t)row * (size_t)n_b + (size_t)col] = exp_lut_h[h];
+    }
+}
+
+extern "C" __global__ void harpe_gram_rtreatment_multi_f64(
+    const unsigned long long* __restrict__ a_packed,
+    const unsigned long long* __restrict__ a_nz,
+    const unsigned long long* __restrict__ b_packed,
+    const unsigned long long* __restrict__ b_nz,
+    const double* __restrict__ exp_lut,
+    const int n_a,
+    const int n_b,
+    const int n_words,
+    double* __restrict__ out
+) {
+    int col = blockIdx.x * GRAM_TILE + threadIdx.x;
+    int row = blockIdx.y * GRAM_TILE + threadIdx.y;
+    if (row < n_a && col < n_b) {
+        const unsigned long long* a_row = a_packed + (size_t)row * (size_t)n_words;
+        const unsigned long long* an_row = a_nz + (size_t)row * (size_t)n_words;
+        const unsigned long long* b_row = b_packed + (size_t)col * (size_t)n_words;
+        const unsigned long long* bn_row = b_nz + (size_t)col * (size_t)n_words;
+        int d2 = 0;
+        for (int w = 0; w < n_words; ++w) {
+            unsigned long long d = a_row[w] ^ b_row[w];
+            unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+            d2 += __popcll(mm | ((mm & an_row[w] & bn_row[w]) << 1));
+        }
+        out[(size_t)row * (size_t)n_b + (size_t)col] = exp_lut[d2];
+    }
+}
 """
 
-_COMPILED_KERNELS: dict[str, object] = {}
+_COMPILED_KERNELS: dict[tuple[int, str], object] = {}
 
 
 def _get_kernel(name: str):
-    if name not in _COMPILED_KERNELS:
-        _COMPILED_KERNELS[name] = cp.RawKernel(_CUDA_SOURCE, name)
-    return _COMPILED_KERNELS[name]
+    key = (int(cp.cuda.Device().id), name)
+    if key not in _COMPILED_KERNELS:
+        _COMPILED_KERNELS[key] = cp.RawKernel(_CUDA_SOURCE, name)
+    return _COMPILED_KERNELS[key]
 
 
 def _split_double_float(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -482,6 +716,7 @@ def rbf_gram_cupy(
         raise ImportError("CuPy is required for rbf_gram_cupy.")
     n_a = int(d_a_packed.shape[0])
     n_b = int(d_b_packed.shape[0])
+    is_multi = d_a_packed.ndim == 2
     out = cp.empty((n_a, n_b), dtype=cp.float64)
     grid = ((n_b + _GRAM_TILE - 1) // _GRAM_TILE, (n_a + _GRAM_TILE - 1) // _GRAM_TILE)
     block = (_GRAM_TILE, _GRAM_TILE)
@@ -490,17 +725,55 @@ def rbf_gram_cupy(
         if d_lut is None:
             lut = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
             d_lut = cp.asarray(lut, dtype=cp.float64)
-        kernel = _get_kernel("harpe_gram_onehot_f64")
-        kernel(
-            grid,
-            block,
-            (d_a_packed, d_b_packed, d_lut, np.int32(n_a), np.int32(n_b), np.int32(d_lut.shape[0]), out),
-        )
+        if is_multi:
+            n_words = int(d_a_packed.shape[1])
+            kernel = _get_kernel("harpe_gram_onehot_multi_f64")
+            kernel(
+                grid,
+                block,
+                (d_a_packed, d_b_packed, d_lut, np.int32(n_a), np.int32(n_b), np.int32(n_words), out),
+            )
+        else:
+            kernel = _get_kernel("harpe_gram_onehot_f64")
+            kernel(
+                grid,
+                block,
+                (d_a_packed, d_b_packed, d_lut, np.int32(n_a), np.int32(n_b), np.int32(d_lut.shape[0]), out),
+            )
         return out
 
     if encoding == "r_treatment":
         mask_even = cp.uint64(0x5555555555555555)
         one = cp.uint64(1)
+        if is_multi:
+            n_words = int(d_a_packed.shape[1])
+            if d_a_nz is None:
+                d_a_nz = (d_a_packed | (d_a_packed >> one)) & mask_even
+                if n_a > 0 and n_words > 0:
+                    d_a_nz[:, 0] |= one
+            if d_b_nz is None:
+                d_b_nz = (d_b_packed | (d_b_packed >> one)) & mask_even
+                if n_b > 0 and n_words > 0:
+                    d_b_nz[:, 0] |= one
+            if d_lut is None:
+                d_lut = cp.asarray(build_exp_lut(gamma, seq_len, dtype=np.float64), dtype=cp.float64)
+            kernel = _get_kernel("harpe_gram_rtreatment_multi_f64")
+            kernel(
+                grid,
+                block,
+                (
+                    d_a_packed,
+                    d_a_nz,
+                    d_b_packed,
+                    d_b_nz,
+                    d_lut,
+                    np.int32(n_a),
+                    np.int32(n_b),
+                    np.int32(n_words),
+                    out,
+                ),
+            )
+            return out
         if d_a_nz is None:
             d_a_nz = ((d_a_packed | (d_a_packed >> one)) & mask_even) | one
         if d_b_nz is None:
@@ -562,16 +835,18 @@ def predict_cupy(
     out_dtype = np.dtype(dtype)
     if n_queries == 0:
         return np.empty((0,), dtype=out_dtype)
-    if seq_len > 32:
-        raise ValueError(f"CuPy bit-packed kernel supports seq_len <= 32, got {seq_len}.")
 
     _ = sv_nz  # Derived on-the-fly in registers inside CUDA kernel
+    is_multi = seq_len > 32
     if sv_packed is None:
-        sv_packed = pack_2bit(sv_codes)
+        sv_packed = pack_2bit_multi(sv_codes) if is_multi else pack_2bit(sv_codes)
 
     use_df32 = out_dtype == np.float32
-    use_u32 = use_df32 and encoding == "onehot" and seq_len <= 16
-    mode_tag = "df32_u32" if use_u32 else ("df32" if use_df32 else "f64")
+    use_u32 = (not is_multi) and use_df32 and encoding == "onehot" and seq_len <= 16
+    if is_multi:
+        mode_tag = "multi_df32" if use_df32 else "multi_f64"
+    else:
+        mode_tag = "df32_u32" if use_u32 else ("df32" if use_df32 else "f64")
     dev_id = int(cp.cuda.Device().id)
     cache_key = (dev_id, encoding, mode_tag)
 
@@ -607,6 +882,118 @@ def predict_cupy(
 
     n_sv = int(sv_packed.shape[0])
     lut_len = int(cached[-1].shape[0])
+    if is_multi:
+        q_packed_host = pack_2bit_multi(query_codes) if q_packed is None else q_packed
+        q_nz_host = (
+            pack_nonzero_mask_multi(q_packed_host, "r_treatment")
+            if encoding == "r_treatment"
+            else None
+        )
+        n_words = int(sv_packed.shape[1])
+        preds = np.empty(n_queries, dtype=np.float64)
+        scalar_intercept = np.float64(intercept)
+        if use_df32:
+            d_sv, d_chi, d_clo, d_lhi, d_llo = cached
+            kernel = _get_kernel(
+                "harpe_onehot_multi_df32" if encoding == "onehot" else "harpe_rtreatment_multi_df32"
+            )
+            for start in range(0, n_queries, batch_size):
+                end = min(start + batch_size, n_queries)
+                b_n = end - start
+                d_q = cp.asarray(q_packed_host[start:end], dtype=cp.uint64)
+                d_out = cp.empty(b_n, dtype=cp.float64)
+                grid = ((b_n + _TILE_SIZE - 1) // _TILE_SIZE,)
+                block = (_TILE_SIZE,)
+                if encoding == "onehot":
+                    kernel(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_sv,
+                            d_chi,
+                            d_clo,
+                            d_lhi,
+                            d_llo,
+                            np.int32(b_n),
+                            np.int32(n_sv),
+                            np.int32(n_words),
+                            scalar_intercept,
+                            d_out,
+                        ),
+                    )
+                else:
+                    d_q_nz = cp.asarray(q_nz_host[start:end], dtype=cp.uint64)
+                    kernel(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_q_nz,
+                            d_sv,
+                            d_chi,
+                            d_clo,
+                            d_lhi,
+                            d_llo,
+                            np.int32(b_n),
+                            np.int32(n_sv),
+                            np.int32(n_words),
+                            scalar_intercept,
+                            d_out,
+                        ),
+                    )
+                preds[start:end] = cp.asnumpy(d_out)
+        else:
+            d_sv, d_coef, d_lut = cached
+            kernel = _get_kernel(
+                "harpe_onehot_multi_f64" if encoding == "onehot" else "harpe_rtreatment_multi_f64"
+            )
+            for start in range(0, n_queries, batch_size):
+                end = min(start + batch_size, n_queries)
+                b_n = end - start
+                d_q = cp.asarray(q_packed_host[start:end], dtype=cp.uint64)
+                d_out = cp.empty(b_n, dtype=cp.float64)
+                grid = ((b_n + _TILE_SIZE - 1) // _TILE_SIZE,)
+                block = (_TILE_SIZE,)
+                if encoding == "onehot":
+                    kernel(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_sv,
+                            d_coef,
+                            d_lut,
+                            np.int32(b_n),
+                            np.int32(n_sv),
+                            np.int32(n_words),
+                            scalar_intercept,
+                            d_out,
+                        ),
+                    )
+                else:
+                    d_q_nz = cp.asarray(q_nz_host[start:end], dtype=cp.uint64)
+                    kernel(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_q_nz,
+                            d_sv,
+                            d_coef,
+                            d_lut,
+                            np.int32(b_n),
+                            np.int32(n_sv),
+                            np.int32(n_words),
+                            scalar_intercept,
+                            d_out,
+                        ),
+                    )
+                preds[start:end] = cp.asnumpy(d_out)
+        if y_scale != 1.0 or y_center != 0.0:
+            preds = preds * float(y_scale) + float(y_center)
+        return preds.astype(out_dtype, copy=False)
+
     q_packed_host = pack_2bit(query_codes) if q_packed is None else q_packed
     q_nz_host = (
         pack_nonzero_mask(q_packed_host, "r_treatment") if encoding == "r_treatment" else None

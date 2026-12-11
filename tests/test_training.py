@@ -144,6 +144,40 @@ def test_sample_balanced_harpe_stratify_bins_and_gpu_nystrom() -> None:
         np.testing.assert_allclose(p_gpu, p_cpu, rtol=1e-9, atol=1e-9)
 
 
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+def test_nystrom_multiword_long_sequence_cpu_gpu_parity(encoding: str) -> None:
+    seqs, y = _make_synthetic_harpe(n=600, seq_len=70, seed=29)
+    res_cpu = train_svr(
+        seqs,
+        y,
+        backend="nystrom",
+        encoding=encoding,
+        gamma=0.005,
+        n_landmarks=250,
+        alpha=0.1,
+        val_fraction=0.2,
+        use_gpu=False,
+        random_state=42,
+    )
+    assert res_cpu.val_r2 is not None and res_cpu.val_r2 > 0.25
+    if cupy_available():
+        res_gpu = train_svr(
+            seqs,
+            y,
+            backend="nystrom",
+            encoding=encoding,
+            gamma=0.005,
+            n_landmarks=250,
+            alpha=0.1,
+            val_fraction=0.2,
+            use_gpu=True,
+            random_state=42,
+        )
+        p_cpu = res_cpu.model.predict(seqs[:40], backend="numba", dtype="float64")
+        p_gpu = res_gpu.model.predict(seqs[:40], backend="cupy", dtype="float64")
+        np.testing.assert_allclose(p_gpu, p_cpu, rtol=1e-9, atol=1e-9)
+
+
 @pytest.mark.parametrize("backend", ["sklearn", "nystrom"])
 def test_train_svr_log1p_transform_roundtrip_and_lut(backend: str, tmp_path) -> None:
     seqs, y_lin = _make_synthetic_harpe(n=800, seq_len=7, seed=19)

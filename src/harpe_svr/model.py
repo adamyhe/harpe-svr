@@ -20,6 +20,7 @@ from harpe_svr.encoding import (
     extract_sliding_windows_packed,
     extract_tss_window,
     pack_2bit,
+    pack_2bit_multi,
     reverse_complement_uint8,
 )
 from harpe_svr.registry import EncodingType
@@ -90,7 +91,11 @@ class HarpeSVR:
 
     def _ensure_packed(self) -> np.ndarray:
         if self._sv_packed is None:
-            self._sv_packed = pack_2bit(self.sv_codes)
+            self._sv_packed = (
+                pack_2bit(self.sv_codes)
+                if self.seq_length <= 32
+                else pack_2bit_multi(self.sv_codes)
+            )
         return self._sv_packed
 
     def _resolve_backend(self, backend: BackendName) -> str:
@@ -215,7 +220,7 @@ class HarpeSVR:
             np.dtype(np.float64) if (apply_transform and self.target_transform != "none") else dtype
         )
         if backend == "numba":
-            sv_packed = self._ensure_packed() if self.seq_length <= 32 else None
+            sv_packed = self._ensure_packed()
             preds = predict_numba(
                 codes,
                 self.sv_codes,

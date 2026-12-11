@@ -63,18 +63,26 @@ def test_backends_match_sklearn_exact(encoding: str, seq_len: int) -> None:
         np.testing.assert_allclose(pred_cp32, expected, rtol=1e-4, atol=1e-4)
 
 
-def test_long_sequence_numba_general_kernel() -> None:
-    # L = 36 > 32 exercises the general uint8 distance-table Numba kernel
-    est, model = _fit_reference_svr(seq_len=36, encoding="r_treatment", n_train=150)
-    rng = np.random.default_rng(55)
-    q_codes = rng.integers(0, 4, size=(40, 36), dtype=np.uint8)
-    expected = est.predict(encode_features(q_codes, encoding="r_treatment", dtype=np.float64))
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("seq_len", [36, 70])
+def test_long_sequence_multiword_numba_and_cupy(encoding: str, seq_len: int) -> None:
+    # L = 36 (2 words) and L = 70 (3 words) exercise multi-word 2-bit POPCNT kernels
+    est, model = _fit_reference_svr(seq_len=seq_len, encoding=encoding, n_train=150)
+    rng = np.random.default_rng(55 + seq_len)
+    q_codes = rng.integers(0, 4, size=(40, seq_len), dtype=np.uint8)
+    expected = est.predict(encode_features(q_codes, encoding=encoding, dtype=np.float64))
 
     pred_nb = model.predict(q_codes, backend="numba", dtype="float64")
     np.testing.assert_allclose(pred_nb, expected, rtol=1e-12, atol=1e-12)
 
+    if cupy_available():
+        pred_cp64 = model.predict(q_codes, backend="cupy", dtype="float64")
+        np.testing.assert_allclose(pred_cp64, expected, rtol=1e-12, atol=1e-12)
+        pred_cp32 = model.predict(q_codes, backend="cupy", dtype="float32")
+        np.testing.assert_allclose(pred_cp32, expected, rtol=1e-4, atol=1e-4)
+
     # Also verify chunked iter_scan for L > 32 matches scan()
-    long_dna = "ACGT" * 20
+    long_dna = "ACGT" * (seq_len // 2 + 5)
     full_pos, full_sc = model.scan(long_dna, stride=3, strand="+", dtype="float64")
     chunked = list(model.iter_scan(long_dna, stride=3, strand="+", dtype="float64", chunk_size=4))
     assert len(chunked) > 1

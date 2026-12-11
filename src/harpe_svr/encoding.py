@@ -44,6 +44,23 @@ def _pack_2bit_numba(codes: np.ndarray) -> np.ndarray:
 
 
 @_njit(cache=True)
+def _pack_2bit_multi_numba(codes: np.ndarray) -> np.ndarray:
+    n, length = codes.shape
+    n_words = (length + 31) // 32
+    out = np.zeros((n, n_words), dtype=np.uint64)
+    three = np.uint64(3)
+    for i in range(n):
+        for w in range(n_words):
+            p0 = w * 32
+            p1 = min(p0 + 32, length)
+            acc = np.uint64(0)
+            for p in range(p0, p1):
+                acc |= (np.uint64(codes[i, p]) & three) << np.uint64(2 * (p - p0))
+            out[i, w] = acc
+    return out
+
+
+@_njit(cache=True)
 def _rolling_pack_2bit_numba(
     mapped: np.ndarray, window: int, stride: int, compute_rev: bool
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -287,6 +304,33 @@ def pack_nonzero_mask(packed: np.ndarray, encoding: EncodingType) -> np.ndarray:
     return nz
 
 
+def pack_2bit_multi(codes: np.ndarray) -> np.ndarray:
+    """Bit-pack a ``uint8`` array of shape ``(N, L)`` (any ``L``) into ``uint64[N, ceil(L/32)]``.
+
+    Word ``w`` stores positions ``32*w .. min(32*(w+1), L) - 1`` at 2 bits per base
+    (``A=00, C=01, G=10, T=11``); unused high bit pairs in the final word are zero.
+    """
+    if codes.ndim != 2:
+        raise ValueError(f"Expected 2D uint8 array, got shape {codes.shape}.")
+    n, length = codes.shape
+    n_words = (length + 31) // 32
+    if n == 0:
+        return np.empty((0, n_words), dtype=np.uint64)
+    return _pack_2bit_multi_numba(np.ascontiguousarray(codes, dtype=np.uint8))
+
+
+def pack_nonzero_mask_multi(packed: np.ndarray, encoding: EncodingType) -> np.ndarray:
+    """Precompute per-word non-A even-bit mask ``uint64[N, W]`` for multi-word sequences.
+
+    Under ``r_treatment``, only word 0, bit 0 (position 0) is forced to 1; unused tail
+    bits in the final word remain 0.
+    """
+    nz = (packed | (packed >> np.uint64(1))) & MASK_EVEN_U64
+    if encoding == "r_treatment" and nz.shape[0] > 0 and nz.shape[1] > 0:
+        nz[:, 0] |= np.uint64(1)
+    return nz
+
+
 def encode_features(
     codes: np.ndarray,
     encoding: EncodingType = "onehot",
@@ -301,20 +345,21 @@ def encode_features(
       (matching R's ``e1071::svm`` formula ``model.matrix`` in ``GSE139635`` / ``GSE225570``).
     """
     n, length = codes.shape
+    codes_i = np.asarray(codes, dtype=np.intp)
     if encoding == "onehot":
         out = np.zeros((n, 4 * length), dtype=dtype)
         rows = np.arange(n)
         for pos in range(length):
-            out[rows, 4 * pos + codes[:, pos]] = 1.0
+            out[rows, 4 * pos + codes_i[:, pos]] = 1.0
         return out
     if encoding == "r_treatment":
         out = np.zeros((n, 3 * length + 1), dtype=dtype)
         rows = np.arange(n)
         # Position 0: 4 columns (A, C, G, T)
-        out[rows, codes[:, 0]] = 1.0
+        out[rows, codes_i[:, 0]] = 1.0
         # Positions 1..L-1: 3 columns (C, G, T); A is all-zeros
         for pos in range(1, length):
-            base = codes[:, pos]
+            base = codes_i[:, pos]
             nz = base > 0
             out[rows[nz], 4 + 3 * (pos - 1) + (base[nz] - 1)] = 1.0
         return out
