@@ -2,18 +2,17 @@
 
 Unified, accelerated Python package and CLI for the **HARPE-derived core promoter Support Vector Regression (SVR)** models developed by **Jim Kadonaga's lab** at UC San Diego.
 
-`harpe-svr` replaces the split R (`e1071` / `SVRpredict.R`) + Python (`scikit-learn==1.3.0` / `SVRpredict.py`) workflow with a single pure-Python package featuring:
+`harpe-svr` replaces the split R (`e1071`) and Python (`scikit-learn==1.3.0`) prediction scripts with a single pure-Python package:
 
-- **All 11 official Kadonaga lab models** auto-downloaded from NCBI GEO (with SHA-256 verification) and converted in **pure Python** (including R RDS v2/v3 XDR streams) on first use into compact portable `.npz` files—no R runtime or pinned `scikit-learn==1.3.0` needed.
-- **Exact hardware `POPCNT` + `exp` lookup-table kernels** in register-blocked parallel **Numba (CPU)** and shared-memory **CuPy (GPU, `float64` & double-float `float32`)**—matching `e1071::predict` and `sklearn.svm.SVR.predict` to `< 1e-10` while scaling to **105k–2.7M seqs/s on CPU** and **2.3M–50M seqs/s on GPU**.
-- **Exhaustive $O(1)$ exact lookup tables** (`model.build_lut()`) for short motifs like `Inr10` ($4^{10} = 1\text{M}$ entries = 4 MB, built in 35 ms on GPU / 0.38 s on CPU) and `TATA` ($4^{12} = 16.8\text{M}$ entries = 64 MB).
-- **Chromosome-scale rolling 2-bit scanning** (`model.scan()`) with chunked bounded-memory execution and exact forward/reverse-strand alignment for any stride.
-- **Exact sequence attribution (`explain()` & `ism()`)**: Single-pass exact *in silico* mutagenesis and exact GkmExplain/DeepLIFT-style per-nucleotide attributions (`mode="importance"` and `"hypothetical"`, with `reference="uniform" | "dinuc_shuffle" | <WT seq>`) across Numba CPU and CuPy GPU—satisfying exact completeness for both `onehot` and `r_treatment` models.
-- **Unified training API** supporting exact `sklearn` (CPU), exact `cuml` (RAPIDS GPU), and fast bit-packed `nystrom` RBF Kernel Ridge (Numba CPU / CuPy GPU), with optional `target_transform="log1p"` for heavy-tailed HARPE activities—all exporting directly to the same `HarpeSVR` inference format.
+- **All 11 official Kadonaga lab models** auto-downloaded from NCBI GEO and cached as compact `.npz` files—no R installation required.
+- **Fast, exact CPU & GPU inference** via Numba (CPU) and CuPy (CUDA GPU), matching `e1071::predict` and `sklearn.svm.SVR.predict` identically while scaling to millions of sequences per second.
+- **Exact $O(1)$ lookup tables** (`model.build_lut()`) for short motifs (`Inr10`, `TATA`) and **streaming sliding-window scanning** (`model.scan()`, `model.iter_scan()`) for arbitrary-length FASTA/genomic sequences.
+- **Single-pass sequence attribution** (`model.explain()` and `model.ism()`): exact GkmExplain/DeepLIFT base-level importance and hypothetical scores (uniform, dinucleotide-shuffle, or WT references) plus exact *in silico* mutagenesis.
+- **Unified training API** supporting exact `sklearn` (CPU), exact `cuml` (RAPIDS GPU), and fast `nystrom` RBF Kernel Ridge (CPU/GPU) with optional `target_transform="log1p"`.
 
 ---
 
-## Official Models Included
+## Official Models
 
 | Model Name | Aliases | Element | Species | Window (rel. +1 TSS) | Length | GEO | Paper |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- | :--- |
@@ -34,14 +33,14 @@ Unified, accelerated Python package and CLI for the **HARPE-derived core promote
 ## Installation
 
 ```bash
-# Base install (parallel Numba CPU + GEO fetcher + sklearn/Nyström training)
+# Base install (CPU Numba inference + GEO fetcher + sklearn/Nyström training)
 pip install -e .
 
 # With CUDA GPU inference & GPU Nyström training (CuPy)
 pip install -e ".[gpu]"
 
 # With exact GPU epsilon-SVR training (RAPIDS cuML, Linux/WSL2 CUDA 12)
-pip install -e ".[cuml]"          # or ".[all-gpu]" for both CuPy + cuML
+pip install -e ".[cuml]"          # or ".[all-gpu]" for CuPy + cuML
 
 # Development & test tools
 pip install -e ".[dev]"
@@ -49,50 +48,31 @@ pip install -e ".[dev]"
 
 ---
 
-## Python API
+## Quickstart (Python)
 
-### Scoring fixed-length elements
+### Scoring elements, aligned promoters, and genomic regions
 
 ```python
 import harpe_svr
 
-# Auto-downloads from GEO and converts to compact .npz on first use
+# Auto-downloads from GEO on first use
 dpr = harpe_svr.load_model("human_dpr_svrb")
-scores = dpr.predict([
-    "CCCTATCGTGTAAACTATA",
-    "TTTTAGTCTATATCTGGTG",
-])
+scores = dpr.predict(["CCCTATCGTGTAAACTATA", "TTTTAGTCTATATCTGGTG"])
 
-# Use CuPy GPU backend or float32 for high-throughput screens
-scores_gpu = dpr.predict(large_seq_list, backend="cupy", dtype="float32")
-```
-
-### Scoring aligned core promoters across multiple elements at once
-
-```python
+# Score aligned promoters across multiple TSS-anchored elements (e.g. [-50..+50], tss_offset=50)
 models = {
     "tata": harpe_svr.load_model("human_tata"),
     "inr": harpe_svr.load_model("human_inr10_dpr_svrb"),
-    "dpr": harpe_svr.load_model("human_dpr_svrb"),
+    "dpr": dpr,
 }
-
-# tss_offset is the 0-based index of the +1 TSS in each promoter string (e.g., 50 for [-50..+50])
 results = harpe_svr.score_promoters(promoter_seqs, tss_offset=50, models=models)
-```
 
-### Exact $O(1)$ lookup tables for `Inr10` / `TATA`
-
-```python
-inr10 = harpe_svr.load_model("human_inr10_tata_svrb")
-inr10.build_lut()  # 4^10 = 1,048,576 entries (~4 MB); subsequent .predict() is O(1)
-scores = inr10.predict(million_10mers)
-```
-
-### Sliding-window scanning
-
-```python
-positions, scores = dpr.scan(long_dna_sequence, stride=1, strand="+")
+# Sliding-window scan across longer DNA (use dpr.iter_scan() for whole-chromosome streaming)
 both = dpr.scan(long_dna_sequence, stride=1, strand="both")
+
+# Optional O(1) lookup table for short motifs (Inr10 / TATA)
+inr10 = harpe_svr.load_model("human_inr10_tata_svrb")
+inr10.build_lut()
 ```
 
 ### Per-nucleotide attribution (`explain` and `ism`)
@@ -100,29 +80,27 @@ both = dpr.scan(long_dna_sequence, stride=1, strand="both")
 ```python
 tata = harpe_svr.load_model("human_tata")
 
-# Exact GkmExplain/DeepLIFT importance scores (shape: n_seqs x 4 x L, A/C/G/T)
-# Default reference="uniform": sum(attr) == tata.predict(seqs) - tata.baseline_score()
+# Exact GkmExplain/DeepLIFT scores (shape: [N, 4, L], A/C/G/T)
 imp = tata.explain(["TTATATAAGGGG"], mode="importance")
-hyp = tata.explain(["TTATATAAGGGG"], mode="hypothetical")  # for TF-MoDISco
+hyp = tata.explain(["TTATATAAGGGG"], mode="hypothetical")  # TF-MoDISco compatible
 
-# Concrete references: dinucleotide shuffles or WT-vs-mutant decomposition
+# Dinucleotide-shuffle or WT-vs-mutant references
 imp_shuf = tata.explain(["TTATATAAGGGG"], reference="dinuc_shuffle", n_shuffles=10)
-imp_mut = tata.explain(["TTCACTAAGAGG"], reference="TTATATAAGGGG")  # sums to f(mut) - f(WT)
+imp_mut = tata.explain(["TTCACTAAGAGG"], reference="TTATATAAGGGG")
 
-# Single-pass exact in silico mutagenesis (shape: n_seqs x 4 x L, delta vs reference)
+# Single-pass exact in silico mutagenesis (shape: [N, 4, L])
 delta = tata.ism(["TTATATAAGGGG"])
 ```
 
-### Training new HARPE SVR models
+### Training new models
 
 ```python
-from harpe_svr import train_svr, grid_search_svr
+from harpe_svr import train_svr
 
-# Exact epsilon-SVR on GPU (backend="cuml") or CPU (backend="sklearn"), or fast GPU/CPU Nyström KRR
 res = train_svr(
     sequences,
     activities,
-    backend="nystrom",       # or "sklearn" (CPU) or "cuml" (exact GPU)
+    backend="nystrom",         # or "sklearn" (CPU) or "cuml" (exact GPU)
     encoding="onehot",
     target_transform="log1p",  # recommended for heavy-tailed HARPE activities
     n_landmarks=4096,
@@ -130,58 +108,35 @@ res = train_svr(
     alpha=1.0,
     val_fraction=0.1,
 )
-print(f"Val R^2 = {res.val_r2:.4f}, r = {res.val_pearson:.4f}, rho = {res.val_spearman:.4f}")
 res.model.save("my_promoter_svr.npz")
 ```
 
 ---
 
-## CLI Usage
+## Quickstart (CLI)
+
+All sequence commands accept TSV, headerless text, or FASTA files (plain or `.gz`).
 
 ```bash
-# List all official models and available acceleration backends
 harpe-svr list
-
-# Pre-download and convert all 11 official GEO models
 harpe-svr download --all
 
-# Score a TSV (or headerless sequence file)
-harpe-svr score -m human_dpr_svrb -i sequences.tsv -s sequence -o scored.tsv
-
-# Score aligned promoters across TATA + Inr + DPR in one pass
+harpe-svr score -m human_dpr_svrb -i sequences.fa.gz -o scored.tsv
 harpe-svr promoters -i promoters.tsv --tss-offset 50 -m human_tata -m human_inr10_dpr_svrb -m human_dpr_svrb -o out.tsv
-
-# Sliding-window scan across a FASTA file
-harpe-svr scan -m human_dpr_svrb -i regions.fa --strand both --min-score 0.5 -o hits.tsv
-
-# Per-nucleotide attribution (TSV or [N, 4, L] .npz) and single-pass exact ISM
-harpe-svr explain -m human_tata -i sequences.tsv --reference uniform -o attr.npz
-harpe-svr ism -m human_tata -i sequences.tsv -o ism_deltas.tsv
-
-# Train a new model from a TSV with `sequence` and `score` columns
-harpe-svr train -i harpe_data.tsv -o custom.npz --backend nystrom --target-transform log1p --n-landmarks 8192
-
-# Benchmark Numba / CuPy throughput on your hardware
+harpe-svr scan -m human_dpr_svrb -i regions.fa.gz --strand both --min-score 0.5 -o hits.tsv
+harpe-svr explain -m human_tata -i sequences.fa --reference uniform -o attr.npz
+harpe-svr ism -m human_tata -i sequences.fa -o ism_deltas.tsv
+harpe-svr train -i harpe_data.tsv.gz -o custom.npz --backend nystrom --target-transform log1p
 harpe-svr benchmark -m human_dpr_svrb -n 10000
 ```
 
 ---
 
-## Performance & Paper Reproduction
+## Documentation
 
-Measured on an AMD Ryzen 7 9800X3D (16 threads) + NVIDIA RTX 5080 (`n = 200,000` queries):
-
-| Model | SVs | Encoding | NumPy BLAS | Numba (`f64`) | CuPy (`f64`) | CuPy (`f32` df) |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| `human_dpr_svrb` | 165,635 | `r_treatment` | 1.3k seqs/s | 108k seqs/s | **2.32M seqs/s** | **3.04M seqs/s** |
-| `human_inr14_dpr_svrc` | 104,342 | `onehot` | 2.1k seqs/s | 301k seqs/s | **3.80M seqs/s** | **7.14M seqs/s** |
-| `human_inr10_tata_svrb` | 10,782 | `onehot` | 28k seqs/s | 2.75M seqs/s | **22.4M seqs/s** | **50.4M seqs/s** |
-
-To verify all 11 official models, check exact match against published GEO promoter BED scores (`4,489/4,489` on `GSE225570`), and reproduce the held-out correlation and retraining benchmarks across all three papers:
-
-```bash
-python scripts/reproduce_papers.py --data-dir /tmp/harpe_repro
-```
+- [Architecture & Backends](docs/architecture.md) — 2-bit bitpacking (`L <= 32` & `L > 32` multi-word POPCNT), `onehot` vs `r_treatment` encodings, double-float GPU kernels, $O(1)$ LUTs, streaming `scan`, and pure-Python R RDS conversion.
+- [Sequence Attribution (`explain` & `ism`)](docs/attribution.md) — mathematical derivation of exact DeepLIFT/GkmExplain and single-pass ISM, reference baselines (`uniform`, `dinuc_shuffle`, WT), `log1p` propagation, and `gkmsvm.gkmexplain` comparison.
+- [Benchmarks & Paper Reproduction](docs/benchmarks.md) — CPU/GPU inference throughput, training speed comparisons, and full reproduction of all three Kadonaga lab papers via `scripts/reproduce_papers.py`.
 
 ---
 

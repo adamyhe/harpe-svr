@@ -22,7 +22,9 @@ from harpe_svr.encoding import (
     decode_uint8,
     encode_uint8,
     pack_2bit,
+    pack_2bit_multi,
     pack_nonzero_mask,
+    pack_nonzero_mask_multi,
 )
 from harpe_svr.registry import EncodingType
 
@@ -206,93 +208,199 @@ def _accum_rtreatment_ref_packed_f64(
 
 
 @njit(parallel=True, cache=True)
-def _accum_general_1d_f64(
-    q_codes: np.ndarray,
-    sv_codes: np.ndarray,
+def _accum_onehot_multi_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
     dual_coef: np.ndarray,
-    pos_dist: np.ndarray,
-    weight_lut: np.ndarray,
-    div2: bool,
+    weight_lut_h: np.ndarray,
+    seq_len: int,
 ) -> np.ndarray:
-    """Parallel Numba general accumulator for L > 32 with 1D LUT (ISM or onehot explain)."""
-    n_q, seq_len = q_codes.shape
-    n_sv = sv_codes.shape[0]
+    """Multi-word 2-bit POPCNT accumulator for onehot ISM / uniform explain (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
     out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
     for j in prange(n_q):
         for i in range(n_sv):
-            d2 = 0
-            for p in range(seq_len):
-                d2 += pos_dist[p, q_codes[j, p], sv_codes[i, p]]
-            idx = d2 >> 1 if div2 else d2
-            w = dual_coef[i] * weight_lut[idx]
-            for p in range(seq_len):
-                out[j, sv_codes[i, p], p] += w
+            h = 0
+            for w_idx in range(n_words):
+                d = q_packed[j, w_idx] ^ sv_packed[i, w_idx]
+                h += _ctpop_u64((d | (d >> one)) & mask_even)
+            w = dual_coef[i] * weight_lut_h[h]
+            for w_idx in range(n_words):
+                tmp = sv_packed[i, w_idx]
+                p0 = w_idx * 32
+                n_p = min(32, seq_len - p0)
+                for k in range(n_p):
+                    out[j, int(tmp & three), p0 + k] += w
+                    tmp >>= np.uint64(2)
     return out
 
 
 @njit(parallel=True, cache=True)
-def _accum_general_rtreatment_explain_f64(
-    q_codes: np.ndarray,
-    sv_codes: np.ndarray,
+def _accum_rtreatment_ism_multi_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
     dual_coef: np.ndarray,
-    pos_dist: np.ndarray,
-    mult_lut_2d: np.ndarray,
+    exp_lut: np.ndarray,
+    seq_len: int,
 ) -> np.ndarray:
-    """Parallel Numba general accumulator for L > 32 r_treatment uniform explain."""
-    n_q, seq_len = q_codes.shape
-    n_sv = sv_codes.shape[0]
-    sv_nz = np.empty(n_sv, dtype=np.int64)
-    for i in range(n_sv):
-        cnt = 0
-        for p in range(1, seq_len):
-            if sv_codes[i, p] > 0:
-                cnt += 1
-        sv_nz[i] = cnt
+    """Multi-word 2-bit POPCNT accumulator for r_treatment ISM (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
     out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
     for j in prange(n_q):
         for i in range(n_sv):
             d2 = 0
-            for p in range(seq_len):
-                d2 += pos_dist[p, q_codes[j, p], sv_codes[i, p]]
-            w = dual_coef[i] * mult_lut_2d[d2, sv_nz[i]]
-            for p in range(seq_len):
-                out[j, sv_codes[i, p], p] += w
+            for w_idx in range(n_words):
+                sv = sv_packed[i, w_idx]
+                sn = (sv | (sv >> one)) & mask_even
+                if w_idx == 0:
+                    sn |= one
+                d = q_packed[j, w_idx] ^ sv
+                m = (d | (d >> one)) & mask_even
+                d2 += _ctpop_u64(m | ((m & q_nz[j, w_idx] & sn) << one))
+            w = dual_coef[i] * exp_lut[d2]
+            for w_idx in range(n_words):
+                tmp = sv_packed[i, w_idx]
+                p0 = w_idx * 32
+                n_p = min(32, seq_len - p0)
+                for k in range(n_p):
+                    out[j, int(tmp & three), p0 + k] += w
+                    tmp >>= np.uint64(2)
     return out
 
 
 @njit(parallel=True, cache=True)
-def _accum_general_ref_f64(
-    q_codes: np.ndarray,
-    r_codes: np.ndarray,
-    sv_codes: np.ndarray,
+def _accum_rtreatment_explain_multi_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
     dual_coef: np.ndarray,
-    pos_dist: np.ndarray,
     mult_lut_2d: np.ndarray,
-    div2: bool,
+    seq_len: int,
 ) -> np.ndarray:
-    """Parallel Numba general accumulator for L > 32 concrete-reference explain."""
-    n_p, seq_len = q_codes.shape
-    n_sv = sv_codes.shape[0]
+    """Multi-word 2-bit POPCNT accumulator for r_treatment uniform explain (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for j in prange(n_q):
+        for i in range(n_sv):
+            d2 = 0
+            n_nz = -1
+            for w_idx in range(n_words):
+                sv = sv_packed[i, w_idx]
+                sn = (sv | (sv >> one)) & mask_even
+                if w_idx == 0:
+                    sn |= one
+                n_nz += _ctpop_u64(sn)
+                d = q_packed[j, w_idx] ^ sv
+                m = (d | (d >> one)) & mask_even
+                d2 += _ctpop_u64(m | ((m & q_nz[j, w_idx] & sn) << one))
+            w = dual_coef[i] * mult_lut_2d[d2, n_nz]
+            for w_idx in range(n_words):
+                tmp = sv_packed[i, w_idx]
+                p0 = w_idx * 32
+                n_p = min(32, seq_len - p0)
+                for k in range(n_p):
+                    out[j, int(tmp & three), p0 + k] += w
+                    tmp >>= np.uint64(2)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_onehot_ref_multi_f64(
+    q_packed: np.ndarray,
+    r_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """Multi-word 2-bit POPCNT accumulator for onehot concrete-reference explain (L > 32)."""
+    n_p, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
     out = np.zeros((n_p, 4, seq_len), dtype=np.float64)
     for j in prange(n_p):
         for i in range(n_sv):
-            dq = 0
-            dr = 0
-            for p in range(seq_len):
-                a = sv_codes[i, p]
-                dq += pos_dist[p, q_codes[j, p], a]
-                dr += pos_dist[p, r_codes[j, p], a]
-            if div2:
-                w = dual_coef[i] * mult_lut_2d[dq >> 1, dr >> 1]
-            else:
-                w = dual_coef[i] * mult_lut_2d[dq, dr]
-            for p in range(seq_len):
-                out[j, sv_codes[i, p], p] += w
+            hq = 0
+            hr = 0
+            for w_idx in range(n_words):
+                sv = sv_packed[i, w_idx]
+                dq = q_packed[j, w_idx] ^ sv
+                hq += _ctpop_u64((dq | (dq >> one)) & mask_even)
+                dr = r_packed[j, w_idx] ^ sv
+                hr += _ctpop_u64((dr | (dr >> one)) & mask_even)
+            w = dual_coef[i] * mult_lut_2d[hq, hr]
+            for w_idx in range(n_words):
+                tmp = sv_packed[i, w_idx]
+                p0 = w_idx * 32
+                n_p_w = min(32, seq_len - p0)
+                for k in range(n_p_w):
+                    out[j, int(tmp & three), p0 + k] += w
+                    tmp >>= np.uint64(2)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_ref_multi_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    r_packed: np.ndarray,
+    r_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """Multi-word 2-bit POPCNT accumulator for r_treatment concrete-reference explain (L > 32)."""
+    n_p, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    out = np.zeros((n_p, 4, seq_len), dtype=np.float64)
+    for j in prange(n_p):
+        for i in range(n_sv):
+            d2q = 0
+            d2r = 0
+            for w_idx in range(n_words):
+                sv = sv_packed[i, w_idx]
+                sn = (sv | (sv >> one)) & mask_even
+                if w_idx == 0:
+                    sn |= one
+                dq = q_packed[j, w_idx] ^ sv
+                mq = (dq | (dq >> one)) & mask_even
+                d2q += _ctpop_u64(mq | ((mq & q_nz[j, w_idx] & sn) << one))
+                dr = r_packed[j, w_idx] ^ sv
+                mr = (dr | (dr >> one)) & mask_even
+                d2r += _ctpop_u64(mr | ((mr & r_nz[j, w_idx] & sn) << one))
+            w = dual_coef[i] * mult_lut_2d[d2q, d2r]
+            for w_idx in range(n_words):
+                tmp = sv_packed[i, w_idx]
+                p0 = w_idx * 32
+                n_p_w = min(32, seq_len - p0)
+                for k in range(n_p_w):
+                    out[j, int(tmp & three), p0 + k] += w
+                    tmp >>= np.uint64(2)
     return out
 
 
 _CUDA_ATTR_SOURCE = r"""
 #define TILE_SIZE 256
+#define MULTI_TILE 128
 #define MASK_EVEN 0x5555555555555555ULL
 
 extern "C" __global__ void harpe_accum_onehot_f64(
@@ -636,6 +744,643 @@ extern "C" __global__ void harpe_accum_rtreatment_ref_f64(
         for (int idx = 0; idx < n_acc; ++idx) dst[idx] = acc[idx];
     }
 }
+
+extern "C" __global__ void harpe_accum_onehot_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ sv_soa,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ weight_lut_h,
+    const int n_q,
+    const int n_sv,
+    const int seq_len,
+    const int n_words,
+    const int sv_per_split,
+    double* __restrict__ out  // [n_splits, n_q, 4, seq_len]
+) {
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+    __shared__ double s_lut[257];
+
+    if (n_words <= 8) {
+        int lut_len = seq_len + 1;
+        for (int t = threadIdx.x; t < lut_len; t += MULTI_TILE) {
+            s_lut[t] = weight_lut_h[t];
+        }
+        __syncthreads();
+    }
+
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int split = blockIdx.y;
+    int w_out = blockIdx.z;
+    int sv_start = split * sv_per_split;
+    int sv_end = sv_start + sv_per_split;
+    if (sv_end > n_sv) sv_end = n_sv;
+
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8];
+    double acc[128];
+    if (j < n_q) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) q_reg[w_idx] = q_row[w_idx];
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
+        int idx = tile + threadIdx.x;
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    int h = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long d = q_reg[w_idx] ^ s_sv[w_idx * MULTI_TILE + k];
+                        h += __popcll((d | (d >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * s_lut[h];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    int h = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long d =
+                            q_row[w_idx] ^ sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        h += __popcll((d | (d >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * weight_lut_h[h];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j < n_q) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_q + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void harpe_accum_rtreatment_ism_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ q_nz,
+    const unsigned long long* __restrict__ sv_soa,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ exp_lut,
+    const int n_q,
+    const int n_sv,
+    const int seq_len,
+    const int n_words,
+    const int sv_per_split,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+    __shared__ double s_lut[513];
+
+    if (n_words <= 8) {
+        int lut_len = 2 * seq_len + 1;
+        for (int t = threadIdx.x; t < lut_len; t += MULTI_TILE) {
+            s_lut[t] = exp_lut[t];
+        }
+        __syncthreads();
+    }
+
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int split = blockIdx.y;
+    int w_out = blockIdx.z;
+    int sv_start = split * sv_per_split;
+    int sv_end = sv_start + sv_per_split;
+    if (sv_end > n_sv) sv_end = n_sv;
+
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* qn_row = (j < n_q) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8];
+    unsigned long long qn_reg[8];
+    double acc[128];
+    if (j < n_q) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                qn_reg[w_idx] = qn_row[w_idx];
+            }
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
+        int idx = tile + threadIdx.x;
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    unsigned long long sv0 = s_sv[k];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long d0 = q_reg[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_reg[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long d = q_reg[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_reg[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * s_lut[d2];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    unsigned long long sv0 = sv_soa[(size_t)sv_idx];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long d0 = q_row[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_row[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long d = q_row[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_row[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * exp_lut[d2];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j < n_q) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_q + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void harpe_accum_rtreatment_explain_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ q_nz,
+    const unsigned long long* __restrict__ sv_soa,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ mult_lut_2d,
+    const int n_q,
+    const int n_sv,
+    const int seq_len,
+    const int n_words,
+    const int n_cols,
+    const int sv_per_split,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int split = blockIdx.y;
+    int w_out = blockIdx.z;
+    int sv_start = split * sv_per_split;
+    int sv_end = sv_start + sv_per_split;
+    if (sv_end > n_sv) sv_end = n_sv;
+
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* qn_row = (j < n_q) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8];
+    unsigned long long qn_reg[8];
+    double acc[128];
+    if (j < n_q) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                qn_reg[w_idx] = qn_row[w_idx];
+            }
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
+        int idx = tile + threadIdx.x;
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
+        __syncthreads();
+
+        if (j < n_q) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    unsigned long long sv0 = s_sv[k];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    int n_nz = __popcll(sn0) - 1;
+                    unsigned long long d0 = q_reg[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_reg[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        n_nz += __popcll(sn);
+                        unsigned long long d = q_reg[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_reg[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2 * n_cols + n_nz];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    unsigned long long sv0 = sv_soa[(size_t)sv_idx];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    int n_nz = __popcll(sn0) - 1;
+                    unsigned long long d0 = q_row[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_row[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        n_nz += __popcll(sn);
+                        unsigned long long d = q_row[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_row[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2 * n_cols + n_nz];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j < n_q) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_q + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void harpe_accum_onehot_ref_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ r_packed,
+    const unsigned long long* __restrict__ sv_soa,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ mult_lut_2d,
+    const int n_p_pairs,
+    const int n_sv,
+    const int seq_len,
+    const int n_words,
+    const int n_cols,
+    const int sv_per_split,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int split = blockIdx.y;
+    int w_out = blockIdx.z;
+    int sv_start = split * sv_per_split;
+    int sv_end = sv_start + sv_per_split;
+    if (sv_end > n_sv) sv_end = n_sv;
+
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
+    const unsigned long long* q_row =
+        (j < n_p_pairs) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* r_row =
+        (j < n_p_pairs) ? (r_packed + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8];
+    unsigned long long r_reg[8];
+    double acc[128];
+    if (j < n_p_pairs) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                r_reg[w_idx] = r_row[w_idx];
+            }
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
+        int idx = tile + threadIdx.x;
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
+        __syncthreads();
+
+        if (j < n_p_pairs) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    int hq = 0;
+                    int hr = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long dq = q_reg[w_idx] ^ sv;
+                        hq += __popcll((dq | (dq >> 1)) & MASK_EVEN);
+                        unsigned long long dr = r_reg[w_idx] ^ sv;
+                        hr += __popcll((dr | (dr >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * mult_lut_2d[hq * n_cols + hr];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    int hq = 0;
+                    int hr = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long dq = q_row[w_idx] ^ sv;
+                        hq += __popcll((dq | (dq >> 1)) & MASK_EVEN);
+                        unsigned long long dr = r_row[w_idx] ^ sv;
+                        hr += __popcll((dr | (dr >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * mult_lut_2d[hq * n_cols + hr];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j < n_p_pairs) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_p_pairs + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void harpe_accum_rtreatment_ref_multi_f64(
+    const unsigned long long* __restrict__ q_packed,
+    const unsigned long long* __restrict__ q_nz,
+    const unsigned long long* __restrict__ r_packed,
+    const unsigned long long* __restrict__ r_nz,
+    const unsigned long long* __restrict__ sv_soa,
+    const double* __restrict__ dual_coef,
+    const double* __restrict__ mult_lut_2d,
+    const int n_p_pairs,
+    const int n_sv,
+    const int seq_len,
+    const int n_words,
+    const int n_cols,
+    const int sv_per_split,
+    double* __restrict__ out
+) {
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int split = blockIdx.y;
+    int w_out = blockIdx.z;
+    int sv_start = split * sv_per_split;
+    int sv_end = sv_start + sv_per_split;
+    if (sv_end > n_sv) sv_end = n_sv;
+
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
+    const unsigned long long* q_row =
+        (j < n_p_pairs) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* qn_row =
+        (j < n_p_pairs) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* r_row =
+        (j < n_p_pairs) ? (r_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* rn_row =
+        (j < n_p_pairs) ? (r_nz + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8], qn_reg[8], r_reg[8], rn_reg[8];
+    double acc[128];
+    if (j < n_p_pairs) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                qn_reg[w_idx] = qn_row[w_idx];
+                r_reg[w_idx] = r_row[w_idx];
+                rn_reg[w_idx] = rn_row[w_idx];
+            }
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
+        int idx = tile + threadIdx.x;
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
+        __syncthreads();
+
+        if (j < n_p_pairs) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    unsigned long long sv0 = s_sv[k];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long dq0 = q_reg[0] ^ sv0;
+                    unsigned long long mq0 = (dq0 | (dq0 >> 1)) & MASK_EVEN;
+                    int d2q = __popcll(mq0 | ((mq0 & qn_reg[0] & sn0) << 1));
+                    unsigned long long dr0 = r_reg[0] ^ sv0;
+                    unsigned long long mr0 = (dr0 | (dr0 >> 1)) & MASK_EVEN;
+                    int d2r = __popcll(mr0 | ((mr0 & rn_reg[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long dq = q_reg[w_idx] ^ sv;
+                        unsigned long long mq = (dq | (dq >> 1)) & MASK_EVEN;
+                        d2q += __popcll(mq | ((mq & qn_reg[w_idx] & sn) << 1));
+                        unsigned long long dr = r_reg[w_idx] ^ sv;
+                        unsigned long long mr = (dr | (dr >> 1)) & MASK_EVEN;
+                        d2r += __popcll(mr | ((mr & rn_reg[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2q * n_cols + d2r];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    unsigned long long sv0 = sv_soa[(size_t)sv_idx];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long dq0 = q_row[0] ^ sv0;
+                    unsigned long long mq0 = (dq0 | (dq0 >> 1)) & MASK_EVEN;
+                    int d2q = __popcll(mq0 | ((mq0 & qn_row[0] & sn0) << 1));
+                    unsigned long long dr0 = r_row[0] ^ sv0;
+                    unsigned long long mr0 = (dr0 | (dr0 >> 1)) & MASK_EVEN;
+                    int d2r = __popcll(mr0 | ((mr0 & rn_row[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long dq = q_row[w_idx] ^ sv;
+                        unsigned long long mq = (dq | (dq >> 1)) & MASK_EVEN;
+                        d2q += __popcll(mq | ((mq & qn_row[w_idx] & sn) << 1));
+                        unsigned long long dr = r_row[w_idx] ^ sv;
+                        unsigned long long mr = (dr | (dr >> 1)) & MASK_EVEN;
+                        d2r += __popcll(mr | ((mr & rn_row[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2q * n_cols + d2r];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (j < n_p_pairs) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_p_pairs + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
+}
 """
 
 _ATTR_KERNELS: dict[tuple[int, str], object] = {}
@@ -659,6 +1404,8 @@ def _get_gpu_sv_coef(model: HarpeSVR):
     cached = model._gpu_cache.get(key)
     if cached is None:
         sv_p = model._ensure_packed()
+        if model.seq_length > 32:
+            sv_p = np.ascontiguousarray(sv_p.T)
         cached = (
             cp.asarray(sv_p, dtype=cp.uint64),
             cp.asarray(model.dual_coef, dtype=cp.float64),
@@ -906,11 +1653,7 @@ def baseline_score(model: HarpeSVR, *, space: AttrSpace = "output") -> float:
 
 def _resolve_attr_backend(model: HarpeSVR, backend: BackendName, n_work: int) -> str:
     if backend == "auto":
-        if (
-            model.seq_length <= 32
-            and cupy_available()
-            and n_work * model.n_support >= 2_000_000
-        ):
+        if cupy_available() and n_work * model.n_support >= 2_000_000:
             return "cupy"
         return "numba"
     if backend in ("lut", "numba"):
@@ -918,8 +1661,6 @@ def _resolve_attr_backend(model: HarpeSVR, backend: BackendName, n_work: int) ->
     if backend == "cupy":
         if not cupy_available():
             raise RuntimeError("backend='cupy' requested, but CuPy / CUDA GPU is unavailable.")
-        if model.seq_length > 32:
-            raise ValueError(f"CuPy attribution supports seq_length <= 32, got {model.seq_length}.")
         return "cupy"
     raise ValueError(f"Unknown backend: {backend!r}")
 
@@ -946,61 +1687,111 @@ def ism(
 
     resolved = _resolve_attr_backend(model, backend, n_q)
     pos_dist_i8 = build_pos_dist_table(seq_len, model.encoding)
+    is_multi = seq_len > 32
     if resolved == "cupy":
         import cupy as cp
 
-        q_p = pack_2bit(codes)
+        q_p = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
         d_sv, d_coef = _get_gpu_sv_coef(model)
         d_q = cp.asarray(q_p, dtype=cp.uint64)
-        grid_x = (n_q + 255) // 256
-        n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+        if is_multi:
+            n_words = int(q_p.shape[1])
+            grid_x = (n_q + 127) // 128
+            n_splits = min(
+                64,
+                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+                max(1, model.n_support // 1024),
+            )
+            grid = (grid_x, n_splits, n_words)
+            block = (128,)
+        else:
+            grid_x = (n_q + 255) // 256
+            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+            grid = (grid_x, n_splits)
+            block = (256,)
         sv_per_split = (model.n_support + n_splits - 1) // n_splits
         d_out = cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-        grid = (grid_x, n_splits)
-        block = (256,)
         if model.encoding == "onehot":
             d_lut = cp.asarray(
                 np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64)),
                 dtype=cp.float64,
             )
-            _get_attr_kernel("harpe_accum_onehot_f64")(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(n_q),
-                    np.int32(model.n_support),
-                    np.int32(seq_len),
-                    np.int32(d_lut.shape[0]),
-                    np.int32(sv_per_split),
-                    d_out,
-                ),
-            )
+            if is_multi:
+                _get_attr_kernel("harpe_accum_onehot_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(q_p.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                _get_attr_kernel("harpe_accum_onehot_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(d_lut.shape[0]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
         else:
-            d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
             d_lut = cp.asarray(build_exp_lut(model.gamma, seq_len, dtype=np.float64), dtype=cp.float64)
-            _get_attr_kernel("harpe_accum_rtreatment_ism_f64")(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_qn,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(n_q),
-                    np.int32(model.n_support),
-                    np.int32(seq_len),
-                    np.int32(d_lut.shape[0]),
-                    np.int32(sv_per_split),
-                    d_out,
-                ),
-            )
+            if is_multi:
+                d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_ism_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(q_p.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_ism_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(d_lut.shape[0]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
         m_mat = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
-    elif seq_len <= 32:
+    elif not is_multi:
         q_p = pack_2bit(codes)
         sv_p = model._ensure_packed()
         if model.encoding == "onehot":
@@ -1013,15 +1804,17 @@ def ism(
                 q_p, q_nz, sv_p, model.dual_coef, exp_lut, seq_len
             )
     else:
-        exp_lut = build_exp_lut(model.gamma, seq_len, dtype=np.float64)
-        m_mat = _accum_general_1d_f64(
-            np.ascontiguousarray(codes, dtype=np.uint8),
-            model.sv_codes,
-            model.dual_coef,
-            pos_dist_i8,
-            exp_lut,
-            False,
-        )
+        q_p = pack_2bit_multi(codes)
+        sv_p = model._ensure_packed()
+        if model.encoding == "onehot":
+            lut_h = np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64))
+            m_mat = _accum_onehot_multi_f64(q_p, sv_p, model.dual_coef, lut_h, seq_len)
+        else:
+            q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
+            exp_lut = build_exp_lut(model.gamma, seq_len, dtype=np.float64)
+            m_mat = _accum_rtreatment_ism_multi_f64(
+                q_p, q_nz, sv_p, model.dual_coef, exp_lut, seq_len
+            )
 
     # Convert accumulated M[j, a, p] -> exact mutation delta [j, b, p]
     pos_dist = pos_dist_i8.astype(np.float64)  # (L, 4, 4)
@@ -1068,64 +1861,120 @@ def _explain_with_references(
     r_flat = np.ascontiguousarray(ref_codes_3d.reshape(n_pairs, seq_len), dtype=np.uint8)
 
     mult_lut_2d, pos_dist = _build_ref_mult_lut(model.gamma, seq_len, model.encoding)
+    is_multi = seq_len > 32
 
     if resolved == "cupy":
         import cupy as cp
 
-        q_p = pack_2bit(q_flat)
-        r_p = pack_2bit(r_flat)
+        q_p = pack_2bit_multi(q_flat) if is_multi else pack_2bit(q_flat)
+        r_p = pack_2bit_multi(r_flat) if is_multi else pack_2bit(r_flat)
         d_sv, d_coef = _get_gpu_sv_coef(model)
         d_q = cp.asarray(q_p, dtype=cp.uint64)
         d_r = cp.asarray(r_p, dtype=cp.uint64)
         d_lut = cp.asarray(mult_lut_2d, dtype=cp.float64)
-        grid_x = (n_pairs + 255) // 256
-        n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+        if is_multi:
+            n_words = int(q_p.shape[1])
+            grid_x = (n_pairs + 127) // 128
+            n_splits = min(
+                64,
+                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+                max(1, model.n_support // 1024),
+            )
+            grid = (grid_x, n_splits, n_words)
+            block = (128,)
+        else:
+            grid_x = (n_pairs + 255) // 256
+            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+            grid = (grid_x, n_splits)
+            block = (256,)
         sv_per_split = (model.n_support + n_splits - 1) // n_splits
         d_out = cp.empty((n_splits, n_pairs, 4, seq_len), dtype=cp.float64)
-        grid = (grid_x, n_splits)
-        block = (256,)
         if model.encoding == "onehot":
-            _get_attr_kernel("harpe_accum_onehot_ref_f64")(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_r,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(n_pairs),
-                    np.int32(model.n_support),
-                    np.int32(seq_len),
-                    np.int32(mult_lut_2d.shape[1]),
-                    np.int32(sv_per_split),
-                    d_out,
-                ),
-            )
+            if is_multi:
+                _get_attr_kernel("harpe_accum_onehot_ref_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_r,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_pairs),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(q_p.shape[1]),
+                        np.int32(mult_lut_2d.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                _get_attr_kernel("harpe_accum_onehot_ref_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_r,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_pairs),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(mult_lut_2d.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
         else:
-            d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
-            d_rn = cp.asarray(pack_nonzero_mask(r_p, "r_treatment"), dtype=cp.uint64)
-            _get_attr_kernel("harpe_accum_rtreatment_ref_f64")(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_qn,
-                    d_r,
-                    d_rn,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(n_pairs),
-                    np.int32(model.n_support),
-                    np.int32(seq_len),
-                    np.int32(mult_lut_2d.shape[1]),
-                    np.int32(sv_per_split),
-                    d_out,
-                ),
-            )
+            if is_multi:
+                d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
+                d_rn = cp.asarray(pack_nonzero_mask_multi(r_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_ref_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_r,
+                        d_rn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_pairs),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(q_p.shape[1]),
+                        np.int32(mult_lut_2d.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
+                d_rn = cp.asarray(pack_nonzero_mask(r_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_ref_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_r,
+                        d_rn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_pairs),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(mult_lut_2d.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
         g_mat = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
-    elif seq_len <= 32:
+    elif not is_multi:
         q_p = pack_2bit(q_flat)
         r_p = pack_2bit(r_flat)
         sv_p = model._ensure_packed()
@@ -1140,16 +1989,19 @@ def _explain_with_references(
                 q_p, q_nz, r_p, r_nz, sv_p, model.dual_coef, mult_lut_2d, seq_len
             )
     else:
-        pos_dist_i8 = build_pos_dist_table(seq_len, model.encoding)
-        g_mat = _accum_general_ref_f64(
-            q_flat,
-            r_flat,
-            model.sv_codes,
-            model.dual_coef,
-            pos_dist_i8,
-            mult_lut_2d,
-            model.encoding == "onehot",
-        )
+        q_p = pack_2bit_multi(q_flat)
+        r_p = pack_2bit_multi(r_flat)
+        sv_p = model._ensure_packed()
+        if model.encoding == "onehot":
+            g_mat = _accum_onehot_ref_multi_f64(
+                q_p, r_p, sv_p, model.dual_coef, mult_lut_2d, seq_len
+            )
+        else:
+            q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
+            r_nz = pack_nonzero_mask_multi(r_p, "r_treatment")
+            g_mat = _accum_rtreatment_ref_multi_f64(
+                q_p, q_nz, r_p, r_nz, sv_p, model.dual_coef, mult_lut_2d, seq_len
+            )
 
     # H[j, b, p] = y_scale * sum_a G[j, a, p] * (d_p(b, a) - d_p(r[j, p], a))
     s_mat = np.einsum("jap,pba->jbp", g_mat, pos_dist)
@@ -1254,59 +2106,110 @@ def explain(
         )
 
     mult_lut, delta_dist = _build_explain_luts(model.gamma, seq_len, model.encoding)
+    is_multi = seq_len > 32
 
     if resolved == "cupy":
         import cupy as cp
 
-        q_p = pack_2bit(codes)
+        q_p = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
         d_sv, d_coef = _get_gpu_sv_coef(model)
         d_q = cp.asarray(q_p, dtype=cp.uint64)
-        grid_x = (n_q + 255) // 256
-        n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+        if is_multi:
+            n_words = int(q_p.shape[1])
+            grid_x = (n_q + 127) // 128
+            n_splits = min(
+                64,
+                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+                max(1, model.n_support // 1024),
+            )
+            grid = (grid_x, n_splits, n_words)
+            block = (128,)
+        else:
+            grid_x = (n_q + 255) // 256
+            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+            grid = (grid_x, n_splits)
+            block = (256,)
         sv_per_split = (model.n_support + n_splits - 1) // n_splits
         d_out = cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-        grid = (grid_x, n_splits)
-        block = (256,)
         if model.encoding == "onehot":
             d_lut = cp.asarray(mult_lut, dtype=cp.float64)
-            _get_attr_kernel("harpe_accum_onehot_f64")(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(n_q),
-                    np.int32(model.n_support),
-                    np.int32(seq_len),
-                    np.int32(d_lut.shape[0]),
-                    np.int32(sv_per_split),
-                    d_out,
-                ),
-            )
+            if is_multi:
+                _get_attr_kernel("harpe_accum_onehot_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(q_p.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                _get_attr_kernel("harpe_accum_onehot_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(d_lut.shape[0]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
         else:
-            d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
             d_lut = cp.asarray(mult_lut, dtype=cp.float64)
-            _get_attr_kernel("harpe_accum_rtreatment_explain_f64")(
-                grid,
-                block,
-                (
-                    d_q,
-                    d_qn,
-                    d_sv,
-                    d_coef,
-                    d_lut,
-                    np.int32(n_q),
-                    np.int32(model.n_support),
-                    np.int32(seq_len),
-                    np.int32(mult_lut.shape[1]),
-                    np.int32(sv_per_split),
-                    d_out,
-                ),
-            )
+            if is_multi:
+                d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_explain_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(q_p.shape[1]),
+                        np.int32(mult_lut.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_explain_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_q),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(mult_lut.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
         g_mat = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
-    elif seq_len <= 32:
+    elif not is_multi:
         q_p = pack_2bit(codes)
         sv_p = model._ensure_packed()
         if model.encoding == "onehot":
@@ -1317,15 +2220,14 @@ def explain(
                 q_p, q_nz, sv_p, model.dual_coef, mult_lut, seq_len
             )
     else:
-        pos_dist_i8 = build_pos_dist_table(seq_len, model.encoding)
-        q_c = np.ascontiguousarray(codes, dtype=np.uint8)
+        q_p = pack_2bit_multi(codes)
+        sv_p = model._ensure_packed()
         if model.encoding == "onehot":
-            g_mat = _accum_general_1d_f64(
-                q_c, model.sv_codes, model.dual_coef, pos_dist_i8, mult_lut, True
-            )
+            g_mat = _accum_onehot_multi_f64(q_p, sv_p, model.dual_coef, mult_lut, seq_len)
         else:
-            g_mat = _accum_general_rtreatment_explain_f64(
-                q_c, model.sv_codes, model.dual_coef, pos_dist_i8, mult_lut
+            q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
+            g_mat = _accum_rtreatment_explain_multi_f64(
+                q_p, q_nz, sv_p, model.dual_coef, mult_lut, seq_len
             )
 
     # hyp[n, b, p] = y_scale * sum_a g_mat[n, a, p] * delta_dist[p, b, a]

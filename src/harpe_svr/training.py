@@ -15,7 +15,13 @@ import numpy as np
 
 from harpe_svr.backends.cupy_backend import cupy_available, rbf_gram_cupy
 from harpe_svr.backends.numba_backend import rbf_gram_numba
-from harpe_svr.encoding import build_exp_lut, encode_features, encode_uint8, pack_2bit
+from harpe_svr.encoding import (
+    build_exp_lut,
+    encode_features,
+    encode_uint8,
+    pack_2bit,
+    pack_2bit_multi,
+)
 from harpe_svr.io import from_sklearn_svr
 from harpe_svr.model import HarpeSVR, TargetTransform
 from harpe_svr.registry import EncodingType
@@ -81,7 +87,7 @@ def _select_landmarks(
     if seq_len <= 32:
         _, uniq_idx = np.unique(pack_2bit(codes), return_index=True)
     else:
-        _, uniq_idx = np.unique(codes, axis=0, return_index=True)
+        _, uniq_idx = np.unique(pack_2bit_multi(codes), axis=0, return_index=True)
 
     n_uniq = uniq_idx.shape[0]
     m = min(n_landmarks, n_uniq)
@@ -159,30 +165,29 @@ def _fit_nystrom_krr(
     if use_gpu and cupy_available():
         import cupy as cp
 
-        use_packed_gpu = seq_len <= 32
-        if use_packed_gpu:
-            d_lm_p = cp.asarray(pack_2bit(lm_codes), dtype=cp.uint64)
-            all_packed = pack_2bit(codes)
-            if encoding == "onehot":
-                lut_f64 = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
-                d_lm_nz = None
-            else:
-                lut_f64 = build_exp_lut(gamma, seq_len, dtype=np.float64)
-                mask_even = cp.uint64(0x5555555555555555)
-                one = cp.uint64(1)
-                d_lm_nz = ((d_lm_p | (d_lm_p >> one)) & mask_even) | one
-            d_lut = cp.asarray(lut_f64, dtype=cp.float64)
-            k_mm_f64 = cp.asnumpy(
-                rbf_gram_cupy(
-                    d_lm_p, d_lm_p, seq_len, gamma, encoding, d_a_nz=d_lm_nz, d_b_nz=d_lm_nz, d_lut=d_lut
-                )
-            )
+        is_multi = seq_len > 32
+        lm_packed_host = pack_2bit_multi(lm_codes) if is_multi else pack_2bit(lm_codes)
+        all_packed = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
+        d_lm_p = cp.asarray(lm_packed_host, dtype=cp.uint64)
+        if encoding == "onehot":
+            lut_f64 = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
+            d_lm_nz = None
         else:
-            lm_feat = cp.asarray(encode_features(lm_codes, encoding=encoding, dtype=np.float32))
-            lm_norm2 = cp.sum(lm_feat * lm_feat, axis=1)
-            d2_mm = lm_norm2[:, None] + lm_norm2[None, :] - 2.0 * (lm_feat @ lm_feat.T)
-            cp.maximum(d2_mm, 0.0, out=d2_mm)
-            k_mm_f64 = cp.asnumpy(cp.exp(-gamma * d2_mm.astype(cp.float64)))
+            lut_f64 = build_exp_lut(gamma, seq_len, dtype=np.float64)
+            mask_even = cp.uint64(0x5555555555555555)
+            one = cp.uint64(1)
+            d_lm_nz = (d_lm_p | (d_lm_p >> one)) & mask_even
+            if is_multi:
+                if m > 0 and d_lm_nz.shape[1] > 0:
+                    d_lm_nz[:, 0] |= one
+            else:
+                d_lm_nz |= one
+        d_lut = cp.asarray(lut_f64, dtype=cp.float64)
+        k_mm_f64 = cp.asnumpy(
+            rbf_gram_cupy(
+                d_lm_p, d_lm_p, seq_len, gamma, encoding, d_a_nz=d_lm_nz, d_b_nz=d_lm_nz, d_lut=d_lut
+            )
+        )
 
         ata_gpu = cp.zeros((m, m), dtype=cp.float64)
         aty_gpu = cp.zeros((m,), dtype=cp.float64)
@@ -190,17 +195,10 @@ def _fit_nystrom_krr(
 
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
-            if use_packed_gpu:
-                d_x_p = cp.asarray(all_packed[start:end], dtype=cp.uint64)
-                k_b = rbf_gram_cupy(
-                    d_x_p, d_lm_p, seq_len, gamma, encoding, d_b_nz=d_lm_nz, d_lut=d_lut
-                )
-            else:
-                x_b = cp.asarray(encode_features(codes[start:end], encoding=encoding, dtype=np.float32))
-                x_norm2 = cp.sum(x_b * x_b, axis=1)
-                d2 = x_norm2[:, None] + lm_norm2[None, :] - 2.0 * (x_b @ lm_feat.T)
-                cp.maximum(d2, 0.0, out=d2)
-                k_b = cp.exp(-gamma * d2.astype(cp.float64))
+            d_x_p = cp.asarray(all_packed[start:end], dtype=cp.uint64)
+            k_b = rbf_gram_cupy(
+                d_x_p, d_lm_p, seq_len, gamma, encoding, d_b_nz=d_lm_nz, d_lut=d_lut
+            )
             # Exact float64 normal-equation accumulation prevents loss of positive-definiteness
             # on ill-conditioned short-motif Gram matrices (e.g. Inr10 with large m).
             ata_gpu += k_b.T @ k_b
@@ -218,8 +216,8 @@ def _fit_nystrom_krr(
     else:
         from scipy.linalg.blas import dsyrk
 
-        lm_packed = pack_2bit(lm_codes) if seq_len <= 32 else None
-        all_packed = pack_2bit(codes) if seq_len <= 32 else None
+        lm_packed = pack_2bit(lm_codes) if seq_len <= 32 else pack_2bit_multi(lm_codes)
+        all_packed = pack_2bit(codes) if seq_len <= 32 else pack_2bit_multi(codes)
         k_mm = rbf_gram_numba(
             lm_codes, lm_codes, gamma, encoding, a_packed=lm_packed, b_packed=lm_packed
         )
@@ -237,7 +235,7 @@ def _fit_nystrom_krr(
                 lm_codes,
                 gamma,
                 encoding,
-                a_packed=all_packed[start:end] if all_packed is not None else None,
+                a_packed=all_packed[start:end],
                 b_packed=lm_packed,
             )
             ata = dsyrk(1.0, k_b.T, beta=1.0, c=ata, lower=1, trans=0, overwrite_c=1)

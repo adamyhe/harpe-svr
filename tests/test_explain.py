@@ -244,12 +244,50 @@ def test_explain_dinuc_shuffle_completeness_and_backends(
         np.testing.assert_allclose(imp_cp, imp_nb, rtol=1e-11, atol=1e-11)
 
 
-def test_explain_concrete_reference_long_sequence_fallback() -> None:
-    model = _make_model(seq_len=36, encoding="onehot", target_transform="log1p", n_sv=40)
-    rng = np.random.default_rng(13)
-    q = rng.integers(0, 4, size=(2, 36), dtype=np.uint8)
-    r = rng.integers(0, 4, size=(2, 36), dtype=np.uint8)
-    imp = model.explain(q, mode="importance", reference=r)
-    pq = model.predict(q, dtype="float64")
-    pr = model.predict(r, dtype="float64")
-    np.testing.assert_allclose(imp.sum(axis=(1, 2)), pq - pr, rtol=1e-10, atol=1e-10)
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("seq_len", [64, 70, 300])
+def test_explain_and_ism_multiword_numba_and_cupy(encoding: str, seq_len: int) -> None:
+    # Covers exact 2-word (64), 3-word (70), and >8-word fallback (300 -> 10 words)
+    n_sv = 30 if seq_len >= 200 else 60
+    model = _make_model(seq_len=seq_len, encoding=encoding, target_transform="log1p", n_sv=n_sv)
+    rng = np.random.default_rng(13 + seq_len)
+    q = rng.integers(0, 4, size=(3, seq_len), dtype=np.uint8)
+    r = rng.integers(0, 4, size=(3, seq_len), dtype=np.uint8)
+
+    pq = model.predict(q, backend="numba", dtype="float64")
+    pr = model.predict(r, backend="numba", dtype="float64")
+
+    imp_unif = model.explain(q, mode="importance", backend="numba")
+    np.testing.assert_allclose(
+        imp_unif.sum(axis=(1, 2)), pq - model.baseline_score(), rtol=1e-10, atol=1e-10
+    )
+
+    imp_ref = model.explain(q, mode="importance", reference=r, backend="numba")
+    np.testing.assert_allclose(imp_ref.sum(axis=(1, 2)), pq - pr, rtol=1e-10, atol=1e-10)
+
+    ism_nb = model.ism(q[:1], backend="numba")
+    if seq_len <= 70:
+        np.testing.assert_allclose(ism_nb, _brute_force_ism(model, q[:1]), rtol=1e-10, atol=1e-10)
+    else:
+        # Spot-check start, middle, and final-word positions against direct prediction
+        ref_score = pq[0]
+        for pos in (0, 31, 32, 150, seq_len - 1):
+            for b in range(4):
+                mut = q[:1].copy()
+                mut[0, pos] = b
+                expected_delta = model.predict(mut, backend="numba", dtype="float64")[0] - ref_score
+                assert ism_nb[0, b, pos] == pytest.approx(expected_delta, rel=1e-10, abs=1e-10)
+
+    if cupy_available():
+        np.testing.assert_allclose(
+            model.explain(q, mode="importance", backend="cupy"), imp_unif, rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            model.explain(q, mode="importance", reference=r, backend="cupy"),
+            imp_ref,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+        np.testing.assert_allclose(
+            model.ism(q[:1], backend="cupy"), ism_nb, rtol=1e-11, atol=1e-11
+        )
