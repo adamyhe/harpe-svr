@@ -17,12 +17,14 @@ All measurements below were recorded on an **AMD Ryzen 7 9800X3D (16 threads)** 
 - **Exhaustive LUT (`Inr10`):** 4 MB table built in `35 ms` on GPU / `0.38 s` on CPU; subsequent `.predict()` is $O(1)$.
 - **Streaming chromosome scan (`human_dpr_svrb`, 1 Mb dual-strand, `stride=1`):** `0.71 s` on RTX 5080.
 
-### Multi-Word `L = 70` Models (`n_sv = 50,000`, `n_q = 10,000`, 3 × `uint64` words)
+### Multi-Word `L = 70` Models (`n_sv = 50,000`, 3 × `uint64` words)
 
-| Encoding | Numba (`f64`) | CuPy (`f64`) | CuPy (`f32` df) | `explain` (100 seqs, Numba / CuPy) |
-| :--- | ---: | ---: | ---: | ---: |
-| `onehot` | 156.5k seqs/s | **685.4k seqs/s** (`diff 3.5e-13`) | 639.1k seqs/s (`diff 1.9e-6`) | 15.9 ms / 15.9 ms |
-| `r_treatment` | 65.0k seqs/s | **643.2k seqs/s** (`diff 2.7e-13`) | 568.4k seqs/s (`diff 9.5e-7`) | 17.7 ms / 16.0 ms |
+| Encoding | Numba (`f64`, `n = 10k`) | CuPy (`f64`, `n = 10k` / `100k`) | CuPy (`f32` df, `n = 10k` / `100k`) | `explain` (100 seqs, Numba / CuPy) | `ism` (100 seqs, Numba / CuPy) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `onehot` | 138k seqs/s | **1.18M** / **3.42M seqs/s** (`diff 5.3e-13`) | 1.15M / **3.53M seqs/s** (`diff 3.8e-6`) | 15.5 ms / **6.5 ms** | 15.6 ms / **6.5 ms** |
+| `r_treatment` | 77k seqs/s | **1.30M** / **3.00M seqs/s** (`diff 4.3e-13`) | 1.17M / **2.78M seqs/s** (`diff 3.8e-6`) | 16.8 ms / **6.6 ms** | 17.2 ms / **6.7 ms** |
+
+- **Small-batch CPU (`n = 4`):** `0.07 ms` (`onehot`) and `0.11 ms` (`r_treatment`) via SV-parallel multi-word chunking.
 
 ---
 

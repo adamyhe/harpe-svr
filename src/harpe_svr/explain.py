@@ -400,6 +400,7 @@ def _accum_rtreatment_ref_multi_f64(
 
 _CUDA_ATTR_SOURCE = r"""
 #define TILE_SIZE 256
+#define MULTI_TILE 128
 #define MASK_EVEN 0x5555555555555555ULL
 
 extern "C" __global__ void harpe_accum_onehot_f64(
@@ -746,7 +747,7 @@ extern "C" __global__ void harpe_accum_rtreatment_ref_f64(
 
 extern "C" __global__ void harpe_accum_onehot_multi_f64(
     const unsigned long long* __restrict__ q_packed,
-    const unsigned long long* __restrict__ sv_packed,
+    const unsigned long long* __restrict__ sv_soa,
     const double* __restrict__ dual_coef,
     const double* __restrict__ weight_lut_h,
     const int n_q,
@@ -754,41 +755,87 @@ extern "C" __global__ void harpe_accum_onehot_multi_f64(
     const int seq_len,
     const int n_words,
     const int sv_per_split,
-    double* __restrict__ out  // zero-initialized [n_splits, n_q, 4, seq_len]
+    double* __restrict__ out  // [n_splits, n_q, 4, seq_len]
 ) {
-    __shared__ double s_coef[TILE_SIZE];
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+    __shared__ double s_lut[257];
+
+    if (n_words <= 8) {
+        int lut_len = seq_len + 1;
+        for (int t = threadIdx.x; t < lut_len; t += MULTI_TILE) {
+            s_lut[t] = weight_lut_h[t];
+        }
+        __syncthreads();
+    }
+
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int split = blockIdx.y;
+    int w_out = blockIdx.z;
     int sv_start = split * sv_per_split;
     int sv_end = sv_start + sv_per_split;
     if (sv_end > n_sv) sv_end = n_sv;
 
-    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
-    size_t stride = (size_t)4 * (size_t)seq_len;
-    double* dst = (j < n_q) ? (out + ((size_t)split * (size_t)n_q + (size_t)j) * stride) : nullptr;
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
 
-    for (int tile = sv_start; tile < sv_end; tile += TILE_SIZE) {
+    const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8];
+    double acc[128];
+    if (j < n_q) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) q_reg[w_idx] = q_row[w_idx];
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
         int idx = tile + threadIdx.x;
-        if (idx < sv_end) s_coef[threadIdx.x] = dual_coef[idx];
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
         __syncthreads();
 
         if (j < n_q) {
-            int limit = (sv_end - tile < TILE_SIZE) ? (sv_end - tile) : TILE_SIZE;
-            for (int k = 0; k < limit; ++k) {
-                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
-                int h = 0;
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long d = q_row[w_idx] ^ sv_row[w_idx];
-                    h += __popcll((d | (d >> 1)) & MASK_EVEN);
-                }
-                double w = s_coef[k] * weight_lut_h[h];
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long tmp = sv_row[w_idx];
-                    int p0 = w_idx * 32;
-                    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    int h = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long d = q_reg[w_idx] ^ s_sv[w_idx * MULTI_TILE + k];
+                        h += __popcll((d | (d >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * s_lut[h];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
                     for (int t = 0; t < n_p; ++t) {
                         int a = (int)(tmp & 3ULL);
-                        dst[a * seq_len + p0 + t] += w;
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    int h = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long d =
+                            q_row[w_idx] ^ sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        h += __popcll((d | (d >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * weight_lut_h[h];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
                         tmp >>= 2;
                     }
                 }
@@ -796,12 +843,24 @@ extern "C" __global__ void harpe_accum_onehot_multi_f64(
         }
         __syncthreads();
     }
+
+    if (j < n_q) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_q + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
 }
 
 extern "C" __global__ void harpe_accum_rtreatment_ism_multi_f64(
     const unsigned long long* __restrict__ q_packed,
     const unsigned long long* __restrict__ q_nz,
-    const unsigned long long* __restrict__ sv_packed,
+    const unsigned long long* __restrict__ sv_soa,
     const double* __restrict__ dual_coef,
     const double* __restrict__ exp_lut,
     const int n_q,
@@ -811,44 +870,104 @@ extern "C" __global__ void harpe_accum_rtreatment_ism_multi_f64(
     const int sv_per_split,
     double* __restrict__ out
 ) {
-    __shared__ double s_coef[TILE_SIZE];
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+    __shared__ double s_lut[513];
+
+    if (n_words <= 8) {
+        int lut_len = 2 * seq_len + 1;
+        for (int t = threadIdx.x; t < lut_len; t += MULTI_TILE) {
+            s_lut[t] = exp_lut[t];
+        }
+        __syncthreads();
+    }
+
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int split = blockIdx.y;
+    int w_out = blockIdx.z;
     int sv_start = split * sv_per_split;
     int sv_end = sv_start + sv_per_split;
     if (sv_end > n_sv) sv_end = n_sv;
 
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
     const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
     const unsigned long long* qn_row = (j < n_q) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
-    size_t stride = (size_t)4 * (size_t)seq_len;
-    double* dst = (j < n_q) ? (out + ((size_t)split * (size_t)n_q + (size_t)j) * stride) : nullptr;
+    unsigned long long q_reg[8];
+    unsigned long long qn_reg[8];
+    double acc[128];
+    if (j < n_q) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                qn_reg[w_idx] = qn_row[w_idx];
+            }
+        }
+    }
 
-    for (int tile = sv_start; tile < sv_end; tile += TILE_SIZE) {
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
         int idx = tile + threadIdx.x;
-        if (idx < sv_end) s_coef[threadIdx.x] = dual_coef[idx];
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
         __syncthreads();
 
         if (j < n_q) {
-            int limit = (sv_end - tile < TILE_SIZE) ? (sv_end - tile) : TILE_SIZE;
-            for (int k = 0; k < limit; ++k) {
-                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
-                int d2 = 0;
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long sv = sv_row[w_idx];
-                    unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
-                    if (w_idx == 0) sn |= 1ULL;
-                    unsigned long long d = q_row[w_idx] ^ sv;
-                    unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
-                    d2 += __popcll(mm | ((mm & qn_row[w_idx] & sn) << 1));
-                }
-                double w = s_coef[k] * exp_lut[d2];
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long tmp = sv_row[w_idx];
-                    int p0 = w_idx * 32;
-                    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    unsigned long long sv0 = s_sv[k];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long d0 = q_reg[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_reg[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long d = q_reg[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_reg[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * s_lut[d2];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
                     for (int t = 0; t < n_p; ++t) {
                         int a = (int)(tmp & 3ULL);
-                        dst[a * seq_len + p0 + t] += w;
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    unsigned long long sv0 = sv_soa[(size_t)sv_idx];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long d0 = q_row[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_row[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long d = q_row[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_row[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * exp_lut[d2];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
                         tmp >>= 2;
                     }
                 }
@@ -856,12 +975,24 @@ extern "C" __global__ void harpe_accum_rtreatment_ism_multi_f64(
         }
         __syncthreads();
     }
+
+    if (j < n_q) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_q + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
 }
 
 extern "C" __global__ void harpe_accum_rtreatment_explain_multi_f64(
     const unsigned long long* __restrict__ q_packed,
     const unsigned long long* __restrict__ q_nz,
-    const unsigned long long* __restrict__ sv_packed,
+    const unsigned long long* __restrict__ sv_soa,
     const double* __restrict__ dual_coef,
     const double* __restrict__ mult_lut_2d,
     const int n_q,
@@ -872,46 +1003,99 @@ extern "C" __global__ void harpe_accum_rtreatment_explain_multi_f64(
     const int sv_per_split,
     double* __restrict__ out
 ) {
-    __shared__ double s_coef[TILE_SIZE];
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int split = blockIdx.y;
+    int w_out = blockIdx.z;
     int sv_start = split * sv_per_split;
     int sv_end = sv_start + sv_per_split;
     if (sv_end > n_sv) sv_end = n_sv;
 
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
+
     const unsigned long long* q_row = (j < n_q) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
     const unsigned long long* qn_row = (j < n_q) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
-    size_t stride = (size_t)4 * (size_t)seq_len;
-    double* dst = (j < n_q) ? (out + ((size_t)split * (size_t)n_q + (size_t)j) * stride) : nullptr;
+    unsigned long long q_reg[8];
+    unsigned long long qn_reg[8];
+    double acc[128];
+    if (j < n_q) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                qn_reg[w_idx] = qn_row[w_idx];
+            }
+        }
+    }
 
-    for (int tile = sv_start; tile < sv_end; tile += TILE_SIZE) {
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
         int idx = tile + threadIdx.x;
-        if (idx < sv_end) s_coef[threadIdx.x] = dual_coef[idx];
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
         __syncthreads();
 
         if (j < n_q) {
-            int limit = (sv_end - tile < TILE_SIZE) ? (sv_end - tile) : TILE_SIZE;
-            for (int k = 0; k < limit; ++k) {
-                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
-                int d2 = 0;
-                int n_nz = -1;
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long sv = sv_row[w_idx];
-                    unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
-                    if (w_idx == 0) sn |= 1ULL;
-                    n_nz += __popcll(sn);
-                    unsigned long long d = q_row[w_idx] ^ sv;
-                    unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
-                    d2 += __popcll(mm | ((mm & qn_row[w_idx] & sn) << 1));
-                }
-                double w = s_coef[k] * mult_lut_2d[d2 * n_cols + n_nz];
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long tmp = sv_row[w_idx];
-                    int p0 = w_idx * 32;
-                    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    unsigned long long sv0 = s_sv[k];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    int n_nz = __popcll(sn0) - 1;
+                    unsigned long long d0 = q_reg[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_reg[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        n_nz += __popcll(sn);
+                        unsigned long long d = q_reg[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_reg[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2 * n_cols + n_nz];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
                     for (int t = 0; t < n_p; ++t) {
                         int a = (int)(tmp & 3ULL);
-                        dst[a * seq_len + p0 + t] += w;
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    unsigned long long sv0 = sv_soa[(size_t)sv_idx];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    int n_nz = __popcll(sn0) - 1;
+                    unsigned long long d0 = q_row[0] ^ sv0;
+                    unsigned long long m0 = (d0 | (d0 >> 1)) & MASK_EVEN;
+                    int d2 = __popcll(m0 | ((m0 & qn_row[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        n_nz += __popcll(sn);
+                        unsigned long long d = q_row[w_idx] ^ sv;
+                        unsigned long long mm = (d | (d >> 1)) & MASK_EVEN;
+                        d2 += __popcll(mm | ((mm & qn_row[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2 * n_cols + n_nz];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
                         tmp >>= 2;
                     }
                 }
@@ -919,15 +1103,27 @@ extern "C" __global__ void harpe_accum_rtreatment_explain_multi_f64(
         }
         __syncthreads();
     }
+
+    if (j < n_q) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_q + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
+    }
 }
 
 extern "C" __global__ void harpe_accum_onehot_ref_multi_f64(
     const unsigned long long* __restrict__ q_packed,
     const unsigned long long* __restrict__ r_packed,
-    const unsigned long long* __restrict__ sv_packed,
+    const unsigned long long* __restrict__ sv_soa,
     const double* __restrict__ dual_coef,
     const double* __restrict__ mult_lut_2d,
-    const int n_p,
+    const int n_p_pairs,
     const int n_sv,
     const int seq_len,
     const int n_words,
@@ -935,50 +1131,109 @@ extern "C" __global__ void harpe_accum_onehot_ref_multi_f64(
     const int sv_per_split,
     double* __restrict__ out
 ) {
-    __shared__ double s_coef[TILE_SIZE];
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int split = blockIdx.y;
+    int w_out = blockIdx.z;
     int sv_start = split * sv_per_split;
     int sv_end = sv_start + sv_per_split;
     if (sv_end > n_sv) sv_end = n_sv;
 
-    const unsigned long long* q_row = (j < n_p) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
-    const unsigned long long* r_row = (j < n_p) ? (r_packed + (size_t)j * (size_t)n_words) : nullptr;
-    size_t stride = (size_t)4 * (size_t)seq_len;
-    double* dst = (j < n_p) ? (out + ((size_t)split * (size_t)n_p + (size_t)j) * stride) : nullptr;
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
 
-    for (int tile = sv_start; tile < sv_end; tile += TILE_SIZE) {
+    const unsigned long long* q_row =
+        (j < n_p_pairs) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* r_row =
+        (j < n_p_pairs) ? (r_packed + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8];
+    unsigned long long r_reg[8];
+    double acc[128];
+    if (j < n_p_pairs) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                r_reg[w_idx] = r_row[w_idx];
+            }
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
         int idx = tile + threadIdx.x;
-        if (idx < sv_end) s_coef[threadIdx.x] = dual_coef[idx];
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
         __syncthreads();
 
-        if (j < n_p) {
-            int limit = (sv_end - tile < TILE_SIZE) ? (sv_end - tile) : TILE_SIZE;
-            for (int k = 0; k < limit; ++k) {
-                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
-                int hq = 0;
-                int hr = 0;
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long sv = sv_row[w_idx];
-                    unsigned long long dq = q_row[w_idx] ^ sv;
-                    hq += __popcll((dq | (dq >> 1)) & MASK_EVEN);
-                    unsigned long long dr = r_row[w_idx] ^ sv;
-                    hr += __popcll((dr | (dr >> 1)) & MASK_EVEN);
-                }
-                double w = s_coef[k] * mult_lut_2d[hq * n_cols + hr];
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long tmp = sv_row[w_idx];
-                    int p0 = w_idx * 32;
-                    int n_p_w = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
-                    for (int t = 0; t < n_p_w; ++t) {
+        if (j < n_p_pairs) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    int hq = 0;
+                    int hr = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long dq = q_reg[w_idx] ^ sv;
+                        hq += __popcll((dq | (dq >> 1)) & MASK_EVEN);
+                        unsigned long long dr = r_reg[w_idx] ^ sv;
+                        hr += __popcll((dr | (dr >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * mult_lut_2d[hq * n_cols + hr];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
                         int a = (int)(tmp & 3ULL);
-                        dst[a * seq_len + p0 + t] += w;
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    int hq = 0;
+                    int hr = 0;
+                    for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long dq = q_row[w_idx] ^ sv;
+                        hq += __popcll((dq | (dq >> 1)) & MASK_EVEN);
+                        unsigned long long dr = r_row[w_idx] ^ sv;
+                        hr += __popcll((dr | (dr >> 1)) & MASK_EVEN);
+                    }
+                    double w = s_coef[k] * mult_lut_2d[hq * n_cols + hr];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
                         tmp >>= 2;
                     }
                 }
             }
         }
         __syncthreads();
+    }
+
+    if (j < n_p_pairs) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_p_pairs + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
     }
 }
 
@@ -987,10 +1242,10 @@ extern "C" __global__ void harpe_accum_rtreatment_ref_multi_f64(
     const unsigned long long* __restrict__ q_nz,
     const unsigned long long* __restrict__ r_packed,
     const unsigned long long* __restrict__ r_nz,
-    const unsigned long long* __restrict__ sv_packed,
+    const unsigned long long* __restrict__ sv_soa,
     const double* __restrict__ dual_coef,
     const double* __restrict__ mult_lut_2d,
-    const int n_p,
+    const int n_p_pairs,
     const int n_sv,
     const int seq_len,
     const int n_words,
@@ -998,56 +1253,132 @@ extern "C" __global__ void harpe_accum_rtreatment_ref_multi_f64(
     const int sv_per_split,
     double* __restrict__ out
 ) {
-    __shared__ double s_coef[TILE_SIZE];
+    __shared__ unsigned long long s_sv[8 * MULTI_TILE];
+    __shared__ double s_coef[MULTI_TILE];
+
     int j = blockIdx.x * blockDim.x + threadIdx.x;
     int split = blockIdx.y;
+    int w_out = blockIdx.z;
     int sv_start = split * sv_per_split;
     int sv_end = sv_start + sv_per_split;
     if (sv_end > n_sv) sv_end = n_sv;
 
-    const unsigned long long* q_row = (j < n_p) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
-    const unsigned long long* qn_row = (j < n_p) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
-    const unsigned long long* r_row = (j < n_p) ? (r_packed + (size_t)j * (size_t)n_words) : nullptr;
-    const unsigned long long* rn_row = (j < n_p) ? (r_nz + (size_t)j * (size_t)n_words) : nullptr;
-    size_t stride = (size_t)4 * (size_t)seq_len;
-    double* dst = (j < n_p) ? (out + ((size_t)split * (size_t)n_p + (size_t)j) * stride) : nullptr;
+    int p0 = w_out * 32;
+    int n_p = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
+    int n_acc = 4 * n_p;
 
-    for (int tile = sv_start; tile < sv_end; tile += TILE_SIZE) {
+    const unsigned long long* q_row =
+        (j < n_p_pairs) ? (q_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* qn_row =
+        (j < n_p_pairs) ? (q_nz + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* r_row =
+        (j < n_p_pairs) ? (r_packed + (size_t)j * (size_t)n_words) : nullptr;
+    const unsigned long long* rn_row =
+        (j < n_p_pairs) ? (r_nz + (size_t)j * (size_t)n_words) : nullptr;
+    unsigned long long q_reg[8], qn_reg[8], r_reg[8], rn_reg[8];
+    double acc[128];
+    if (j < n_p_pairs) {
+        for (int idx = 0; idx < n_acc; ++idx) acc[idx] = 0.0;
+        if (n_words <= 8) {
+            for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                q_reg[w_idx] = q_row[w_idx];
+                qn_reg[w_idx] = qn_row[w_idx];
+                r_reg[w_idx] = r_row[w_idx];
+                rn_reg[w_idx] = rn_row[w_idx];
+            }
+        }
+    }
+
+    for (int tile = sv_start; tile < sv_end; tile += MULTI_TILE) {
         int idx = tile + threadIdx.x;
-        if (idx < sv_end) s_coef[threadIdx.x] = dual_coef[idx];
+        if (idx < sv_end) {
+            s_coef[threadIdx.x] = dual_coef[idx];
+            if (n_words <= 8) {
+                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
+                    s_sv[w_idx * MULTI_TILE + threadIdx.x] =
+                        sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)idx];
+                }
+            } else {
+                s_sv[threadIdx.x] = sv_soa[(size_t)w_out * (size_t)n_sv + (size_t)idx];
+            }
+        }
         __syncthreads();
 
-        if (j < n_p) {
-            int limit = (sv_end - tile < TILE_SIZE) ? (sv_end - tile) : TILE_SIZE;
-            for (int k = 0; k < limit; ++k) {
-                const unsigned long long* sv_row = sv_packed + (size_t)(tile + k) * (size_t)n_words;
-                int d2q = 0;
-                int d2r = 0;
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long sv = sv_row[w_idx];
-                    unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
-                    if (w_idx == 0) sn |= 1ULL;
-                    unsigned long long dq = q_row[w_idx] ^ sv;
-                    unsigned long long mq = (dq | (dq >> 1)) & MASK_EVEN;
-                    d2q += __popcll(mq | ((mq & qn_row[w_idx] & sn) << 1));
-                    unsigned long long dr = r_row[w_idx] ^ sv;
-                    unsigned long long mr = (dr | (dr >> 1)) & MASK_EVEN;
-                    d2r += __popcll(mr | ((mr & rn_row[w_idx] & sn) << 1));
-                }
-                double w = s_coef[k] * mult_lut_2d[d2q * n_cols + d2r];
-                for (int w_idx = 0; w_idx < n_words; ++w_idx) {
-                    unsigned long long tmp = sv_row[w_idx];
-                    int p0 = w_idx * 32;
-                    int n_p_w = (seq_len - p0 < 32) ? (seq_len - p0) : 32;
-                    for (int t = 0; t < n_p_w; ++t) {
+        if (j < n_p_pairs) {
+            int limit = (sv_end - tile < MULTI_TILE) ? (sv_end - tile) : MULTI_TILE;
+            if (n_words <= 8) {
+                for (int k = 0; k < limit; ++k) {
+                    unsigned long long sv0 = s_sv[k];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long dq0 = q_reg[0] ^ sv0;
+                    unsigned long long mq0 = (dq0 | (dq0 >> 1)) & MASK_EVEN;
+                    int d2q = __popcll(mq0 | ((mq0 & qn_reg[0] & sn0) << 1));
+                    unsigned long long dr0 = r_reg[0] ^ sv0;
+                    unsigned long long mr0 = (dr0 | (dr0 >> 1)) & MASK_EVEN;
+                    int d2r = __popcll(mr0 | ((mr0 & rn_reg[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv = s_sv[w_idx * MULTI_TILE + k];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long dq = q_reg[w_idx] ^ sv;
+                        unsigned long long mq = (dq | (dq >> 1)) & MASK_EVEN;
+                        d2q += __popcll(mq | ((mq & qn_reg[w_idx] & sn) << 1));
+                        unsigned long long dr = r_reg[w_idx] ^ sv;
+                        unsigned long long mr = (dr | (dr >> 1)) & MASK_EVEN;
+                        d2r += __popcll(mr | ((mr & rn_reg[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2q * n_cols + d2r];
+                    unsigned long long tmp = s_sv[w_out * MULTI_TILE + k];
+                    for (int t = 0; t < n_p; ++t) {
                         int a = (int)(tmp & 3ULL);
-                        dst[a * seq_len + p0 + t] += w;
+                        acc[a * n_p + t] += w;
+                        tmp >>= 2;
+                    }
+                }
+            } else {
+                for (int k = 0; k < limit; ++k) {
+                    int sv_idx = tile + k;
+                    unsigned long long sv0 = sv_soa[(size_t)sv_idx];
+                    unsigned long long sn0 = ((sv0 | (sv0 >> 1)) & MASK_EVEN) | 1ULL;
+                    unsigned long long dq0 = q_row[0] ^ sv0;
+                    unsigned long long mq0 = (dq0 | (dq0 >> 1)) & MASK_EVEN;
+                    int d2q = __popcll(mq0 | ((mq0 & qn_row[0] & sn0) << 1));
+                    unsigned long long dr0 = r_row[0] ^ sv0;
+                    unsigned long long mr0 = (dr0 | (dr0 >> 1)) & MASK_EVEN;
+                    int d2r = __popcll(mr0 | ((mr0 & rn_row[0] & sn0) << 1));
+                    for (int w_idx = 1; w_idx < n_words; ++w_idx) {
+                        unsigned long long sv =
+                            sv_soa[(size_t)w_idx * (size_t)n_sv + (size_t)sv_idx];
+                        unsigned long long sn = (sv | (sv >> 1)) & MASK_EVEN;
+                        unsigned long long dq = q_row[w_idx] ^ sv;
+                        unsigned long long mq = (dq | (dq >> 1)) & MASK_EVEN;
+                        d2q += __popcll(mq | ((mq & qn_row[w_idx] & sn) << 1));
+                        unsigned long long dr = r_row[w_idx] ^ sv;
+                        unsigned long long mr = (dr | (dr >> 1)) & MASK_EVEN;
+                        d2r += __popcll(mr | ((mr & rn_row[w_idx] & sn) << 1));
+                    }
+                    double w = s_coef[k] * mult_lut_2d[d2q * n_cols + d2r];
+                    unsigned long long tmp = s_sv[k];
+                    for (int t = 0; t < n_p; ++t) {
+                        int a = (int)(tmp & 3ULL);
+                        acc[a * n_p + t] += w;
                         tmp >>= 2;
                     }
                 }
             }
         }
         __syncthreads();
+    }
+
+    if (j < n_p_pairs) {
+        size_t stride = (size_t)4 * (size_t)seq_len;
+        double* dst = out + ((size_t)split * (size_t)n_p_pairs + (size_t)j) * stride;
+        for (int a = 0; a < 4; ++a) {
+            double* dst_a = dst + (size_t)a * (size_t)seq_len + (size_t)p0;
+            int base_a = a * n_p;
+            for (int t = 0; t < n_p; ++t) {
+                dst_a[t] = acc[base_a + t];
+            }
+        }
     }
 }
 """
@@ -1073,6 +1404,8 @@ def _get_gpu_sv_coef(model: HarpeSVR):
     cached = model._gpu_cache.get(key)
     if cached is None:
         sv_p = model._ensure_packed()
+        if model.seq_length > 32:
+            sv_p = np.ascontiguousarray(sv_p.T)
         cached = (
             cp.asarray(sv_p, dtype=cp.uint64),
             cp.asarray(model.dual_coef, dtype=cp.float64),
@@ -1361,16 +1694,23 @@ def ism(
         q_p = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
         d_sv, d_coef = _get_gpu_sv_coef(model)
         d_q = cp.asarray(q_p, dtype=cp.uint64)
-        grid_x = (n_q + 255) // 256
-        n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+        if is_multi:
+            n_words = int(q_p.shape[1])
+            grid_x = (n_q + 127) // 128
+            n_splits = min(
+                64,
+                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+                max(1, model.n_support // 1024),
+            )
+            grid = (grid_x, n_splits, n_words)
+            block = (128,)
+        else:
+            grid_x = (n_q + 255) // 256
+            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+            grid = (grid_x, n_splits)
+            block = (256,)
         sv_per_split = (model.n_support + n_splits - 1) // n_splits
-        d_out = (
-            cp.zeros((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-            if is_multi
-            else cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-        )
-        grid = (grid_x, n_splits)
-        block = (256,)
+        d_out = cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
         if model.encoding == "onehot":
             d_lut = cp.asarray(
                 np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64)),
@@ -1532,16 +1872,23 @@ def _explain_with_references(
         d_q = cp.asarray(q_p, dtype=cp.uint64)
         d_r = cp.asarray(r_p, dtype=cp.uint64)
         d_lut = cp.asarray(mult_lut_2d, dtype=cp.float64)
-        grid_x = (n_pairs + 255) // 256
-        n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+        if is_multi:
+            n_words = int(q_p.shape[1])
+            grid_x = (n_pairs + 127) // 128
+            n_splits = min(
+                64,
+                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+                max(1, model.n_support // 1024),
+            )
+            grid = (grid_x, n_splits, n_words)
+            block = (128,)
+        else:
+            grid_x = (n_pairs + 255) // 256
+            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+            grid = (grid_x, n_splits)
+            block = (256,)
         sv_per_split = (model.n_support + n_splits - 1) // n_splits
-        d_out = (
-            cp.zeros((n_splits, n_pairs, 4, seq_len), dtype=cp.float64)
-            if is_multi
-            else cp.empty((n_splits, n_pairs, 4, seq_len), dtype=cp.float64)
-        )
-        grid = (grid_x, n_splits)
-        block = (256,)
+        d_out = cp.empty((n_splits, n_pairs, 4, seq_len), dtype=cp.float64)
         if model.encoding == "onehot":
             if is_multi:
                 _get_attr_kernel("harpe_accum_onehot_ref_multi_f64")(
@@ -1767,16 +2114,23 @@ def explain(
         q_p = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
         d_sv, d_coef = _get_gpu_sv_coef(model)
         d_q = cp.asarray(q_p, dtype=cp.uint64)
-        grid_x = (n_q + 255) // 256
-        n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+        if is_multi:
+            n_words = int(q_p.shape[1])
+            grid_x = (n_q + 127) // 128
+            n_splits = min(
+                64,
+                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+                max(1, model.n_support // 1024),
+            )
+            grid = (grid_x, n_splits, n_words)
+            block = (128,)
+        else:
+            grid_x = (n_q + 255) // 256
+            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
+            grid = (grid_x, n_splits)
+            block = (256,)
         sv_per_split = (model.n_support + n_splits - 1) // n_splits
-        d_out = (
-            cp.zeros((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-            if is_multi
-            else cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-        )
-        grid = (grid_x, n_splits)
-        block = (256,)
+        d_out = cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
         if model.encoding == "onehot":
             d_lut = cp.asarray(mult_lut, dtype=cp.float64)
             if is_multi:

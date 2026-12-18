@@ -64,30 +64,43 @@ def test_backends_match_sklearn_exact(encoding: str, seq_len: int) -> None:
 
 
 @pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
-@pytest.mark.parametrize("seq_len", [36, 70])
+@pytest.mark.parametrize("seq_len", [36, 64, 70, 300])
 def test_long_sequence_multiword_numba_and_cupy(encoding: str, seq_len: int) -> None:
-    # L = 36 (2 words) and L = 70 (3 words) exercise multi-word 2-bit POPCNT kernels
-    est, model = _fit_reference_svr(seq_len=seq_len, encoding=encoding, n_train=150)
+    # Covers 2-word (36, 64), 3-word (70), and >8-word fallback (300 -> 10 words)
+    n_train = 40 if seq_len >= 200 else 100
+    est, model = _fit_reference_svr(seq_len=seq_len, encoding=encoding, n_train=n_train)
     rng = np.random.default_rng(55 + seq_len)
-    q_codes = rng.integers(0, 4, size=(40, seq_len), dtype=np.uint8)
+    q_unique = rng.integers(0, 4, size=(20, seq_len), dtype=np.uint8)
+    # Include duplicates to exercise multi-word deduplication
+    q_codes = np.vstack([q_unique, q_unique[:6]])
     expected = est.predict(encode_features(q_codes, encoding=encoding, dtype=np.float64))
 
-    pred_nb = model.predict(q_codes, backend="numba", dtype="float64")
+    pred_nb = model.predict(q_codes, backend="numba", dtype="float64", deduplicate=True)
+    pred_nb_nodup = model.predict(q_codes, backend="numba", dtype="float64", deduplicate=False)
     np.testing.assert_allclose(pred_nb, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(pred_nb_nodup, expected, rtol=1e-12, atol=1e-12)
 
     if cupy_available():
-        pred_cp64 = model.predict(q_codes, backend="cupy", dtype="float64")
+        pred_cp64 = model.predict(q_codes, backend="cupy", dtype="float64", deduplicate=True)
         np.testing.assert_allclose(pred_cp64, expected, rtol=1e-12, atol=1e-12)
-        pred_cp32 = model.predict(q_codes, backend="cupy", dtype="float32")
+        pred_cp32 = model.predict(q_codes, backend="cupy", dtype="float32", deduplicate=False)
         np.testing.assert_allclose(pred_cp32, expected, rtol=1e-4, atol=1e-4)
 
-    # Also verify chunked iter_scan for L > 32 matches scan()
-    long_dna = "ACGT" * (seq_len // 2 + 5)
-    full_pos, full_sc = model.scan(long_dna, stride=3, strand="+", dtype="float64")
-    chunked = list(model.iter_scan(long_dna, stride=3, strand="+", dtype="float64", chunk_size=4))
-    assert len(chunked) > 1
-    np.testing.assert_array_equal(np.concatenate([p for _, p, _ in chunked]), full_pos)
-    np.testing.assert_allclose(np.concatenate([s for _, _, s in chunked]), full_sc, rtol=1e-12, atol=1e-12)
+    if seq_len <= 70:
+        # Verify chunked iter_scan with both strands, ambiguous N, and non-ASCII matches scan()
+        long_dna = "ACGT" * (seq_len // 2) + "N" + "TGCA" * (seq_len // 2) + "é" + "ACGT" * (seq_len // 4 + 2)
+        both = model.scan(long_dna, stride=3, strand="both", dtype="float64")
+        pos_f, sc_f = both["+"]
+        pos_r, sc_r = both["-"]
+        np.testing.assert_array_equal(pos_r, pos_f)
+        chunked = list(model.iter_scan(long_dna, stride=3, strand="both", dtype="float64", chunk_size=4))
+        ch_f_pos = np.concatenate([p for st, p, _ in chunked if st == "+"])
+        ch_f_sc = np.concatenate([s for st, _, s in chunked if st == "+"])
+        ch_r_sc = np.concatenate([s for st, _, s in chunked if st == "-"])
+        np.testing.assert_array_equal(ch_f_pos, pos_f)
+        np.testing.assert_allclose(ch_f_sc, sc_f, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(ch_r_sc, sc_r, rtol=1e-12, atol=1e-12, equal_nan=True)
+        assert np.any(np.isnan(sc_f)) and np.any(np.isfinite(sc_f))
 
 
 @pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
@@ -151,12 +164,12 @@ def test_ambiguous_bases_and_scan_both_strands() -> None:
 
 
 @pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
-def test_numba_sv_parallel_small_batch_matches_large(encoding: str) -> None:
+@pytest.mark.parametrize("seq_len", [12, 40])
+def test_numba_sv_parallel_small_batch_matches_large(encoding: str, seq_len: int) -> None:
     from harpe_svr.model import HarpeSVR
 
-    rng = np.random.default_rng(77)
-    seq_len = 12
-    n_sv = 5000  # >= 4096 triggers SV-parallel path for n_q <= 16
+    rng = np.random.default_rng(77 + seq_len)
+    n_sv = 4500  # >= 4096 triggers SV-parallel path for n_q <= 16
     model = HarpeSVR(
         sv_codes=rng.integers(0, 4, size=(n_sv, seq_len), dtype=np.uint8),
         dual_coef=rng.normal(0.0, 1.0, size=n_sv),
@@ -165,7 +178,7 @@ def test_numba_sv_parallel_small_batch_matches_large(encoding: str) -> None:
         encoding=encoding,
         seq_length=seq_len,
     )
-    q = rng.integers(0, 4, size=(32, seq_len), dtype=np.uint8)
+    q = rng.integers(0, 4, size=(20, seq_len), dtype=np.uint8)
     p_large = model.predict(q, backend="numba", dtype="float64", deduplicate=False)
     p_small1 = model.predict(q[:1], backend="numba", dtype="float64", deduplicate=False)
     p_small5 = model.predict(q[:5], backend="numba", dtype="float64", deduplicate=False)

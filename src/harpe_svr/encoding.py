@@ -493,7 +493,11 @@ def extract_sliding_windows(
             np.empty((0,), dtype=bool),
             np.empty((0,), dtype=np.int64),
         )
-    raw = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+    try:
+        raw_bytes = seq.encode("ascii")
+    except UnicodeEncodeError:
+        raw_bytes = seq.encode("latin-1", errors="replace")
+    raw = np.frombuffer(raw_bytes, dtype=np.uint8)
     mapped = _ASCII_TO_INT[raw]
     # Strided sliding window view
     all_windows = np.lib.stride_tricks.sliding_window_view(mapped, window)[::stride]

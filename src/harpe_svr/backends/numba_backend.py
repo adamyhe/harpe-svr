@@ -275,13 +275,34 @@ def _score_onehot_multi_f64(
     exp_lut_h: np.ndarray,
     intercept: float,
 ) -> np.ndarray:
-    """Multi-word 2-bit POPCNT scorer for onehot models with any sequence length (L > 32)."""
+    """Register-blocked (2 queries/block) multi-word 2-bit POPCNT scorer for onehot (L > 32)."""
     n_q, n_words = q_packed.shape
     n_sv = sv_packed.shape[0]
     mask_even = np.uint64(0x5555555555555555)
     one = np.uint64(1)
     out = np.empty(n_q, dtype=np.float64)
-    for j in prange(n_q):
+
+    n_blocks = n_q // 2
+    for b in prange(n_blocks):
+        j = b * 2
+        a0 = intercept
+        a1 = intercept
+        for i in range(n_sv):
+            h0 = 0
+            h1 = 0
+            for w in range(n_words):
+                sv = sv_packed[i, w]
+                d0 = q_packed[j, w] ^ sv
+                h0 += _ctpop_u64((d0 | (d0 >> one)) & mask_even)
+                d1 = q_packed[j + 1, w] ^ sv
+                h1 += _ctpop_u64((d1 | (d1 >> one)) & mask_even)
+            c = dual_coef[i]
+            a0 += c * exp_lut_h[h0]
+            a1 += c * exp_lut_h[h1]
+        out[j] = a0
+        out[j + 1] = a1
+
+    for j in prange(n_blocks * 2, n_q):
         acc = intercept
         for i in range(n_sv):
             h = 0
@@ -294,6 +315,45 @@ def _score_onehot_multi_f64(
 
 
 @njit(parallel=True, cache=True)
+def _score_onehot_multi_small_q_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut_h: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """SV-parallel multi-word onehot scorer for small query batches (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            acc = 0.0
+            for i in range(s0, s1):
+                h = 0
+                for w in range(n_words):
+                    d = q_packed[j, w] ^ sv_packed[i, w]
+                    h += _ctpop_u64((d | (d >> one)) & mask_even)
+                acc += dual_coef[i] * exp_lut_h[h]
+            partials[t, j] = acc
+    out = np.empty(n_q, dtype=np.float64)
+    for j in range(n_q):
+        s = intercept
+        for t in range(n_chunks):
+            s += partials[t, j]
+        out[j] = s
+    return out
+
+
+@njit(parallel=True, cache=True)
 def _score_rtreatment_multi_f64(
     q_packed: np.ndarray,
     q_nz: np.ndarray,
@@ -302,26 +362,103 @@ def _score_rtreatment_multi_f64(
     exp_lut: np.ndarray,
     intercept: float,
 ) -> np.ndarray:
-    """Multi-word 2-bit POPCNT scorer for r_treatment models with any sequence length (L > 32)."""
+    """Register-blocked (2 queries/block) multi-word 2-bit POPCNT scorer for r_treatment (L > 32)."""
     n_q, n_words = q_packed.shape
     n_sv = sv_packed.shape[0]
     mask_even = np.uint64(0x5555555555555555)
     one = np.uint64(1)
     out = np.empty(n_q, dtype=np.float64)
-    for j in prange(n_q):
-        acc = intercept
+
+    n_blocks = n_q // 2
+    for b in prange(n_blocks):
+        j = b * 2
+        a0 = intercept
+        a1 = intercept
         for i in range(n_sv):
-            d2 = 0
-            for w in range(n_words):
+            sv0 = sv_packed[i, 0]
+            sn0 = ((sv0 | (sv0 >> one)) & mask_even) | one
+            d0 = q_packed[j, 0] ^ sv0
+            m0 = (d0 | (d0 >> one)) & mask_even
+            d2_0 = _ctpop_u64(m0 | ((m0 & q_nz[j, 0] & sn0) << one))
+            d1 = q_packed[j + 1, 0] ^ sv0
+            m1 = (d1 | (d1 >> one)) & mask_even
+            d2_1 = _ctpop_u64(m1 | ((m1 & q_nz[j + 1, 0] & sn0) << one))
+            for w in range(1, n_words):
                 sv = sv_packed[i, w]
                 sn = (sv | (sv >> one)) & mask_even
-                if w == 0:
-                    sn |= one
+                d0 = q_packed[j, w] ^ sv
+                m0 = (d0 | (d0 >> one)) & mask_even
+                d2_0 += _ctpop_u64(m0 | ((m0 & q_nz[j, w] & sn) << one))
+                d1 = q_packed[j + 1, w] ^ sv
+                m1 = (d1 | (d1 >> one)) & mask_even
+                d2_1 += _ctpop_u64(m1 | ((m1 & q_nz[j + 1, w] & sn) << one))
+            c = dual_coef[i]
+            a0 += c * exp_lut[d2_0]
+            a1 += c * exp_lut[d2_1]
+        out[j] = a0
+        out[j + 1] = a1
+
+    for j in prange(n_blocks * 2, n_q):
+        acc = intercept
+        for i in range(n_sv):
+            sv0 = sv_packed[i, 0]
+            sn0 = ((sv0 | (sv0 >> one)) & mask_even) | one
+            d0 = q_packed[j, 0] ^ sv0
+            m0 = (d0 | (d0 >> one)) & mask_even
+            d2 = _ctpop_u64(m0 | ((m0 & q_nz[j, 0] & sn0) << one))
+            for w in range(1, n_words):
+                sv = sv_packed[i, w]
+                sn = (sv | (sv >> one)) & mask_even
                 d = q_packed[j, w] ^ sv
                 m = (d | (d >> one)) & mask_even
                 d2 += _ctpop_u64(m | ((m & q_nz[j, w] & sn) << one))
             acc += dual_coef[i] * exp_lut[d2]
         out[j] = acc
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _score_rtreatment_multi_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut: np.ndarray,
+    intercept: float,
+) -> np.ndarray:
+    """SV-parallel multi-word r_treatment scorer for small query batches (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            acc = 0.0
+            for i in range(s0, s1):
+                d2 = 0
+                for w in range(n_words):
+                    sv = sv_packed[i, w]
+                    sn = (sv | (sv >> one)) & mask_even
+                    if w == 0:
+                        sn |= one
+                    d = q_packed[j, w] ^ sv
+                    m = (d | (d >> one)) & mask_even
+                    d2 += _ctpop_u64(m | ((m & q_nz[j, w] & sn) << one))
+                acc += dual_coef[i] * exp_lut[d2]
+            partials[t, j] = acc
+    out = np.empty(n_q, dtype=np.float64)
+    for j in range(n_q):
+        s = intercept
+        for t in range(n_chunks):
+            s += partials[t, j]
+        out[j] = s
     return out
 
 
@@ -520,15 +657,26 @@ def predict_numba(
     else:
         q_m = pack_2bit_multi(query_codes) if q_packed is None else q_packed
         sv_m = pack_2bit_multi(sv_codes) if sv_packed is None else sv_packed
+        use_sv_parallel = n_queries <= 16 and n_sv >= 4096
         if encoding == "onehot":
             exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
-            preds = _score_onehot_multi_f64(q_m, sv_m, coef_f64, exp_lut_h, float(intercept))
+            if use_sv_parallel:
+                preds = _score_onehot_multi_small_q_f64(
+                    q_m, sv_m, coef_f64, exp_lut_h, float(intercept)
+                )
+            else:
+                preds = _score_onehot_multi_f64(q_m, sv_m, coef_f64, exp_lut_h, float(intercept))
         elif encoding == "r_treatment":
             q_nz_m = pack_nonzero_mask_multi(q_m, "r_treatment")
             exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
-            preds = _score_rtreatment_multi_f64(
-                q_m, q_nz_m, sv_m, coef_f64, exp_lut, float(intercept)
-            )
+            if use_sv_parallel:
+                preds = _score_rtreatment_multi_small_q_f64(
+                    q_m, q_nz_m, sv_m, coef_f64, exp_lut, float(intercept)
+                )
+            else:
+                preds = _score_rtreatment_multi_f64(
+                    q_m, q_nz_m, sv_m, coef_f64, exp_lut, float(intercept)
+                )
         else:
             raise ValueError(f"Unsupported encoding: {encoding!r}")
 

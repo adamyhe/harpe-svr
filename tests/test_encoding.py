@@ -15,7 +15,9 @@ from harpe_svr.encoding import (
     extract_sliding_windows_packed,
     extract_tss_window,
     pack_2bit,
+    pack_2bit_multi,
     pack_nonzero_mask,
+    pack_nonzero_mask_multi,
     reverse_complement,
     reverse_complement_uint8,
     tss_slice_bounds,
@@ -168,3 +170,51 @@ def test_rolling_packed_sliding_windows_exact(window: int, stride: int) -> None:
     np.testing.assert_array_equal(valid_p, valid_ref)
     np.testing.assert_array_equal(fwd_p[valid_p], fwd_ref[valid_ref])
     np.testing.assert_array_equal(rev_p[valid_p], rev_ref[valid_ref])
+
+
+@pytest.mark.parametrize("seq_len", [32, 33, 64, 65])
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+def test_pack_2bit_multi_boundaries_and_empty(seq_len: int, encoding: str) -> None:
+    expected_words = (seq_len + 31) // 32
+    empty = np.empty((0, seq_len), dtype=np.uint8)
+    packed_empty = pack_2bit_multi(empty)
+    assert packed_empty.shape == (0, expected_words)
+    assert packed_empty.dtype == np.uint64
+    nz_empty = pack_nonzero_mask_multi(packed_empty, encoding)
+    assert nz_empty.shape == (0, expected_words)
+
+    rng = np.random.default_rng(100 + seq_len)
+    a = rng.integers(0, 4, size=(12, seq_len), dtype=np.uint8)
+    b = rng.integers(0, 4, size=(15, seq_len), dtype=np.uint8)
+
+    fa = encode_features(a, encoding=encoding, dtype=np.float64)
+    fb = encode_features(b, encoding=encoding, dtype=np.float64)
+    dense_d2 = np.sum((fa[:, None, :] - fb[None, :, :]) ** 2, axis=2)
+
+    pa = pack_2bit_multi(a)
+    pb = pack_2bit_multi(b)
+    assert pa.shape == (12, expected_words)
+    mask_even = np.uint64(0x5555555555555555)
+
+    nza = pack_nonzero_mask_multi(pa, encoding)
+    nzb = pack_nonzero_mask_multi(pb, encoding)
+    packed_d2 = np.zeros((12, 15), dtype=np.float64)
+    for i in range(12):
+        for j in range(15):
+            acc = 0
+            for w in range(expected_words):
+                diff = pa[i, w] ^ pb[j, w]
+                mm = (diff | (diff >> np.uint64(1))) & mask_even
+                if encoding == "onehot":
+                    acc += 2 * int(mm).bit_count()
+                else:
+                    acc += int(mm).bit_count() + int(mm & nza[i, w] & nzb[j, w]).bit_count()
+            packed_d2[i, j] = acc
+    np.testing.assert_array_equal(packed_d2, dense_d2)
+
+
+def test_extract_sliding_windows_non_ascii() -> None:
+    codes, valid, pos = extract_sliding_windows("ACGTéACGTA", window=4, stride=1, allow_ambiguous=True)
+    assert list(pos) == [0, 1, 2, 3, 4, 5, 6]
+    assert list(valid) == [True, False, False, False, False, True, True]
+    assert decode_uint8(codes[valid]) == ["ACGT", "ACGT", "CGTA"]

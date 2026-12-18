@@ -137,7 +137,7 @@ class HarpeSVR:
             ``uint8[N, L]`` array.
         backend : {"auto", "numba", "cupy", "lut"}
             Execution backend. ``"auto"`` uses an exhaustive LUT if built, otherwise
-            parallel Numba (falling back to NumPy).
+            parallel Numba.
         dtype : np.dtype | str
             Computation precision (``np.float64`` for bit-exact equivalence with
             LIBSVM/e1071/sklearn, ``np.float32`` for maximum throughput).
@@ -149,7 +149,7 @@ class HarpeSVR:
         round_digits : int | None
             Optional decimal rounding (the original Kadonaga scripts round to 2).
         batch_size : int | None
-            Optional batch size override for ``numpy`` or ``cupy`` backends.
+            Optional batch size override for the ``cupy`` backend.
         """
         codes, valid_mask = encode_uint8(
             sequences, expected_length=self.seq_length, allow_ambiguous=allow_ambiguous
@@ -171,28 +171,54 @@ class HarpeSVR:
             packed = pack_2bit(valid_codes)
             valid_scores = self._lut[packed].astype(out_dtype, copy=False)  # type: ignore[index]
         else:
-            if deduplicate and self.seq_length <= 32 and valid_codes.shape[0] > 1:
-                packed_q = pack_2bit(valid_codes)
-                uniq_packed, first_idx, inv_idx = np.unique(
-                    packed_q, return_index=True, return_inverse=True
-                )
-                if first_idx.shape[0] < valid_codes.shape[0]:
-                    uniq_scores = self._predict_core(
-                        valid_codes[first_idx],
-                        resolved,
-                        out_dtype,
-                        batch_size,
-                        q_packed=uniq_packed,
+            if deduplicate and valid_codes.shape[0] > 1:
+                if self.seq_length <= 32:
+                    packed_q = pack_2bit(valid_codes)
+                    uniq_packed, first_idx, inv_idx = np.unique(
+                        packed_q, return_index=True, return_inverse=True
                     )
-                    valid_scores = uniq_scores[inv_idx]
+                    if first_idx.shape[0] < valid_codes.shape[0]:
+                        uniq_scores = self._predict_core(
+                            valid_codes[first_idx],
+                            resolved,
+                            out_dtype,
+                            batch_size,
+                            q_packed=uniq_packed,
+                        )
+                        valid_scores = uniq_scores[inv_idx]
+                    else:
+                        valid_scores = self._predict_core(
+                            valid_codes,
+                            resolved,
+                            out_dtype,
+                            batch_size,
+                            q_packed=packed_q,
+                        )
                 else:
-                    valid_scores = self._predict_core(
-                        valid_codes,
-                        resolved,
-                        out_dtype,
-                        batch_size,
-                        q_packed=packed_q,
+                    packed_q = pack_2bit_multi(valid_codes)
+                    row_view = packed_q.view(
+                        np.dtype((np.void, packed_q.shape[1] * packed_q.dtype.itemsize))
+                    ).ravel()
+                    _, first_idx, inv_idx = np.unique(
+                        row_view, return_index=True, return_inverse=True
                     )
+                    if first_idx.shape[0] < valid_codes.shape[0]:
+                        uniq_scores = self._predict_core(
+                            valid_codes[first_idx],
+                            resolved,
+                            out_dtype,
+                            batch_size,
+                            q_packed=np.ascontiguousarray(packed_q[first_idx]),
+                        )
+                        valid_scores = uniq_scores[inv_idx]
+                    else:
+                        valid_scores = self._predict_core(
+                            valid_codes,
+                            resolved,
+                            out_dtype,
+                            batch_size,
+                            q_packed=packed_q,
+                        )
             else:
                 valid_scores = self._predict_core(valid_codes, resolved, out_dtype, batch_size)
 
@@ -366,25 +392,41 @@ class HarpeSVR:
                 codes, valid_m, _ = extract_sliding_windows(
                     chunk_seq, window=self.seq_length, stride=stride, allow_ambiguous=True
                 )
+                all_valid = bool(np.all(valid_m))
+                valid_codes = codes if all_valid else codes[valid_m]
                 if need_fwd:
-                    sc_f = self.predict(
-                        codes,
-                        backend=resolved,  # type: ignore[arg-type]
-                        dtype=out_dtype,
-                        allow_ambiguous=True,
-                        deduplicate=deduplicate,
-                    )
-                    sc_f[~valid_m] = np.nan
+                    if valid_codes.shape[0] == 0:
+                        sc_f = np.full(codes.shape[0], np.nan, dtype=out_dtype)
+                    else:
+                        valid_sc_f = self.predict(
+                            valid_codes,
+                            backend=resolved,  # type: ignore[arg-type]
+                            dtype=out_dtype,
+                            allow_ambiguous=False,
+                            deduplicate=deduplicate,
+                        )
+                        if all_valid:
+                            sc_f = valid_sc_f
+                        else:
+                            sc_f = np.full(codes.shape[0], np.nan, dtype=out_dtype)
+                            sc_f[valid_m] = valid_sc_f
                     yield "+", chunk_pos, sc_f
                 if need_rev:
-                    sc_r = self.predict(
-                        reverse_complement_uint8(codes),
-                        backend=resolved,  # type: ignore[arg-type]
-                        dtype=out_dtype,
-                        allow_ambiguous=True,
-                        deduplicate=deduplicate,
-                    )
-                    sc_r[~valid_m] = np.nan
+                    if valid_codes.shape[0] == 0:
+                        sc_r = np.full(codes.shape[0], np.nan, dtype=out_dtype)
+                    else:
+                        valid_sc_r = self.predict(
+                            reverse_complement_uint8(valid_codes),
+                            backend=resolved,  # type: ignore[arg-type]
+                            dtype=out_dtype,
+                            allow_ambiguous=False,
+                            deduplicate=deduplicate,
+                        )
+                        if all_valid:
+                            sc_r = valid_sc_r
+                        else:
+                            sc_r = np.full(codes.shape[0], np.nan, dtype=out_dtype)
+                            sc_r[valid_m] = valid_sc_r
                     yield "-", chunk_pos, sc_r
 
     def scan(
