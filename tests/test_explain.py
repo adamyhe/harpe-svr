@@ -291,3 +291,47 @@ def test_explain_and_ism_multiword_numba_and_cupy(encoding: str, seq_len: int) -
         np.testing.assert_allclose(
             model.ism(q[:1], backend="cupy"), ism_nb, rtol=1e-11, atol=1e-11
         )
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+def test_explain_mode_both_reference_mode_and_explain_variants(encoding: str) -> None:
+    from harpe_svr import explain_variants
+
+    model = _make_model(seq_len=10, encoding=encoding, target_transform="log1p", n_sv=50, seed=41)
+    rng = np.random.default_rng(88)
+    q_seqs = decode_uint8(rng.integers(0, 4, size=(4, 10), dtype=np.uint8))
+    ref_seqs = decode_uint8(rng.integers(0, 4, size=(4, 10), dtype=np.uint8))
+
+    # 1. mode="both" (uniform & empty) matches separate calls identically
+    imp_u, hyp_u = model.explain(q_seqs, mode="both", backend="numba")
+    np.testing.assert_allclose(imp_u, model.explain(q_seqs, mode="importance", backend="numba"), atol=1e-13)
+    np.testing.assert_allclose(hyp_u, model.explain(q_seqs, mode="hypothetical", backend="numba"), atol=1e-13)
+    empty_imp, empty_hyp = model.explain([], mode="both")
+    assert empty_imp.shape == (0, 4, 10) and empty_hyp.shape == (0, 4, 10)
+
+    # 2. reference_mode disambiguates M == N (paired vs. broadcast panel)
+    imp_paired, hyp_paired = model.explain(
+        q_seqs, mode="both", reference=ref_seqs, reference_mode="paired", backend="numba"
+    )
+    imp_bcast = model.explain(
+        q_seqs, mode="importance", reference=ref_seqs, reference_mode="broadcast", backend="numba"
+    )
+    pq = model.predict(q_seqs, backend="numba", dtype="float64")
+    pr = model.predict(ref_seqs, backend="numba", dtype="float64")
+    np.testing.assert_allclose(imp_paired.sum(axis=(1, 2)), pq - pr, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(imp_bcast.sum(axis=(1, 2)), pq - pr.mean(), rtol=1e-10, atol=1e-10)
+    assert not np.allclose(imp_paired, imp_bcast)
+    assert hyp_paired.shape == (4, 4, 10)
+
+    # paired mode rejects mismatched counts
+    with pytest.raises(ValueError, match="reference_mode='paired'"):
+        model.explain(q_seqs, reference=ref_seqs[:2], reference_mode="paired")
+
+    # 3. explain_variants (single WT broadcast & paired WT list)
+    wt = q_seqs[0]
+    ev_single = model.explain_variants(wt, q_seqs, backend="numba")
+    np.testing.assert_allclose(ev_single.sum(axis=(1, 2)), pq - pq[0], rtol=1e-10, atol=1e-10)
+    ev_paired = explain_variants(model, ref_seqs, q_seqs, backend="numba")
+    np.testing.assert_allclose(ev_paired, imp_paired, rtol=1e-13, atol=1e-13)
+    with pytest.raises(ValueError, match="reference_mode='paired'"):
+        explain_variants(model, ref_seqs[:2], q_seqs)

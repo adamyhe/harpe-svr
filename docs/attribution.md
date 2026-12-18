@@ -35,6 +35,7 @@ $$H_{b,p}(x) = \sum_{a=0}^{3} \underbrace{\left(\sum_{i:\, s_{i,p}=a} \alpha_i m
 This requires only **one pass** over the support vectors (`O(N_sv · L)`) and guarantees:
 - **Zero-mean hypotheticals (`mode="hypothetical"`):** $\frac{1}{4}\sum_{b=0}^{3} H_{b,p}(x) = 0$ at every position $p$ (ready for TF-MoDISco).
 - **Exact completeness (`mode="importance"`):** $\sum_{b,p} \text{imp}_{b,p}(x) = f(x) - \text{model.baseline\_score()}$.
+- **Single-pass dual output (`mode="both"`):** Returns `(importance, hypothetical)` from one support-vector pass (and `harpe-svr explain --mode both -o modisco.npz` writes `importance`, `hypothetical`, `onehot`, `sequences`, and `seq_ids` directly for TF-MoDISco).
 
 ### Concrete Reference Sequences (`reference="dinuc_shuffle"` or WT Sequence)
 When attributing against one or more concrete reference sequences $r^{(1)}, \dots, r^{(K)}$, $D_0(s_i)$ is replaced by $D(r^{(k)}, s_i)$ via a 2D integer multiplier LUT $m(D_x, D_r)$:
@@ -43,7 +44,7 @@ $$H_{b,p}(x \mid r) = \sum_{a=0}^{3} G_{a,p}(x, r)\,\big(d_p(b, a) - d_p(r_p, a)
 
 Key properties:
 - **Exact completeness:** $\sum_{b,p} \text{imp}_{b,p}(x) = f(x) - \frac{1}{K}\sum_{k=1}^{K} f(r^{(k)})$.
-- **WT-vs-mutant decomposition:** Passing a wild-type promoter (`reference=wt_seq`) assigns identically `0.0` to all unmutated positions and decomposes $f(\text{mut}) - f(\text{WT})$ across the mutated positions. For any single-base mutant, the attribution at the mutated base equals the **exact ISM delta**.
+- **WT-vs-mutant decomposition:** Passing a wild-type promoter (`reference=wt_seq` or `model.explain_variants(wt, alt)`) assigns identically `0.0` to all unmutated positions and decomposes $f(\text{mut}) - f(\text{WT})$ across the mutated positions. For any single-base mutant, the attribution at the mutated base equals the **exact ISM delta**. Use `reference_mode="paired"` or `reference_mode="broadcast"` to disambiguate flat reference collections when `len(reference) == len(sequences)`.
 - **Dinucleotide shuffles (`reference="dinuc_shuffle"`):** Uses an exact Altschul–Erickson Eulerian-walk dinucleotide shuffle (`harpe_svr.dinuc_shuffle`), preserving exact dinucleotide counts and terminal bases. Note that on very short 10–19 bp motifs (e.g., `TTATATAAGGGG`), dinucleotide shuffles often retain partial motif fragments (`TA`/`AT` runs), so `reference="uniform"` is usually preferred for short HARPE elements while `reference="dinuc_shuffle"` is useful for longer windows (`L >= 50`).
 
 ### Output-Space Propagation for `target_transform="log1p"`

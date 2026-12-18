@@ -31,7 +31,8 @@ from harpe_svr.registry import EncodingType
 if TYPE_CHECKING:
     from harpe_svr.model import BackendName, HarpeSVR
 
-ExplainMode = Literal["importance", "hypothetical"]
+ExplainMode = Literal["importance", "hypothetical", "both"]
+ReferenceMode = Literal["auto", "paired", "broadcast"]
 AttrSpace = Literal["output", "linear"]
 
 
@@ -1572,11 +1573,33 @@ def _resolve_reference_codes(
     reference: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None,
     codes: np.ndarray,
     *,
+    reference_mode: ReferenceMode = "auto",
     n_shuffles: int,
     random_state: int,
 ) -> np.ndarray | None:
     """Normalize ``reference`` into ``None`` (uniform baseline) or ``uint8[N, K, L]``."""
+    if reference_mode not in ("auto", "paired", "broadcast"):
+        raise ValueError(
+            f"reference_mode must be 'auto', 'paired', or 'broadcast', got {reference_mode!r}."
+        )
     n_q, seq_len = codes.shape
+
+    def _align_flat_refs(r_codes: np.ndarray) -> np.ndarray:
+        if r_codes.shape[0] == 0:
+            raise ValueError("reference sequence collection cannot be empty.")
+        if reference_mode == "paired":
+            if r_codes.shape[0] != n_q:
+                raise ValueError(
+                    f"reference_mode='paired' requires {n_q} reference sequences, "
+                    f"got {r_codes.shape[0]}."
+                )
+            return r_codes[:, None, :]
+        if reference_mode == "broadcast":
+            return np.broadcast_to(r_codes[None, :, :], (n_q, r_codes.shape[0], seq_len)).copy()
+        if r_codes.shape[0] == n_q:
+            return r_codes[:, None, :]
+        return np.broadcast_to(r_codes[None, :, :], (n_q, r_codes.shape[0], seq_len)).copy()
+
     if reference is None or (isinstance(reference, str) and reference == "uniform"):
         return None
     if isinstance(reference, str) and reference == "dinuc_shuffle":
@@ -1591,9 +1614,7 @@ def _resolve_reference_codes(
             return np.broadcast_to(r_codes[None, :, :], (n_q, 1, seq_len)).copy()
         if arr.ndim == 2:
             r_codes, _ = encode_uint8(arr, expected_length=seq_len, allow_ambiguous=False)
-            if r_codes.shape[0] == n_q:
-                return r_codes[:, None, :]
-            return np.broadcast_to(r_codes[None, :, :], (n_q, r_codes.shape[0], seq_len)).copy()
+            return _align_flat_refs(r_codes)
         if arr.ndim == 3:
             if arr.shape[0] != n_q or arr.shape[2] != seq_len or arr.shape[1] < 1:
                 raise ValueError(
@@ -1610,9 +1631,7 @@ def _resolve_reference_codes(
         raise ValueError("reference sequence collection cannot be empty.")
     if isinstance(ref_list[0], str):
         r_codes, _ = encode_uint8(ref_list, expected_length=seq_len, allow_ambiguous=False)  # type: ignore[arg-type]
-        if r_codes.shape[0] == n_q:
-            return r_codes[:, None, :]
-        return np.broadcast_to(r_codes[None, :, :], (n_q, r_codes.shape[0], seq_len)).copy()
+        return _align_flat_refs(r_codes)
 
     # Nested per-query sequences: Sequence[Sequence[str]] of length N, each with K strings
     if len(ref_list) != n_q:
@@ -2029,6 +2048,8 @@ def _explain_with_references(
     imp = np.zeros_like(hyp)
     row_q = np.arange(n_q)[:, None]
     imp[row_q, codes, p_idx] = hyp[row_q, codes, p_idx]
+    if mode == "both":
+        return imp.astype(out_dtype, copy=False), hyp.astype(out_dtype, copy=False)
     return imp.astype(out_dtype, copy=False)
 
 
@@ -2038,12 +2059,13 @@ def explain(
     *,
     mode: ExplainMode = "importance",
     reference: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None = "uniform",
+    reference_mode: ReferenceMode = "auto",
     n_shuffles: int = 10,
     random_state: int = 42,
     backend: BackendName = "auto",
     space: AttrSpace = "output",
     dtype: str | np.dtype | type = np.float64,
-) -> np.ndarray:
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Compute exact GkmExplain / DeepLIFT base-level attributions in a single pass.
 
     Parameters
@@ -2052,7 +2074,7 @@ def explain(
         Trained or official HARPE-SVR model (``onehot`` or ``r_treatment``).
     sequences : Sequence[str] | np.ndarray
         Fixed-length DNA strings or ``uint8[N, L]`` array.
-    mode : {"importance", "hypothetical"}
+    mode : {"importance", "hypothetical", "both"}
         - ``"hypothetical"``: ``[N, 4, L]`` hypothetical contribution scores for all 4 bases
           at every position (exact zero mean across A/C/G/T under ``reference="uniform"``,
           TF-MoDISco compatible; anchored to the reference base(s) under concrete references).
@@ -2060,16 +2082,21 @@ def explain(
           ``attr[i].sum() == model.predict(seq_i) - baseline_score(model)`` under
           ``reference="uniform"``, or ``model.predict(seq_i) - mean_k model.predict(ref_ik)``
           under concrete reference sequences / ``"dinuc_shuffle"``.
+        - ``"both"``: returns ``(importance, hypothetical)`` from a single support-vector pass.
     reference : "uniform" | "dinuc_shuffle" | str | Sequence[str] | Sequence[Sequence[str]] | ndarray | None
         Baseline reference:
         - ``"uniform"`` (or ``None``, default): exact analytical uniform-base expectation.
         - ``"dinuc_shuffle"``: average exact attributions across ``n_shuffles`` Altschul–Erickson
           dinucleotide-preserving shuffles per query sequence.
         - Single DNA string (or 1D code array): broadcast to all queries (e.g., WT vs. mutants).
-        - Flat sequence of ``M`` strings (or 2D ``[M, L]`` array): paired 1-to-1 when ``M == N``,
-          or broadcast as ``M`` shared background references per query when ``M != N``.
+        - Flat sequence of ``M`` strings (or 2D ``[M, L]`` array): controlled by ``reference_mode``.
         - Nested ``Sequence[Sequence[str]]`` of shape ``(N, K)`` or 3D ``uint8[N, K, L]`` array:
           ``K`` concrete references per query, averaged.
+    reference_mode : {"auto", "paired", "broadcast"}
+        Disambiguates flat reference lists / 2D arrays:
+        - ``"paired"``: require ``M == N`` and pair 1-to-1 (raises ``ValueError`` otherwise).
+        - ``"broadcast"``: average all ``M`` references as a shared background panel for every query.
+        - ``"auto"`` (default): pair 1-to-1 when ``M == N``, broadcast otherwise.
     n_shuffles : int
         Number of dinucleotide shuffles per sequence when ``reference="dinuc_shuffle"``.
     random_state : int
@@ -2079,17 +2106,26 @@ def explain(
         the exact DeepLIFT rule so completeness holds in raw ``expm1`` activity space;
         ``"linear"`` returns attributions in ``log1p`` energy space.
     """
-    if mode not in ("importance", "hypothetical"):
-        raise ValueError(f"mode must be 'importance' or 'hypothetical', got {mode!r}.")
+    if mode not in ("importance", "hypothetical", "both"):
+        raise ValueError(f"mode must be 'importance', 'hypothetical', or 'both', got {mode!r}.")
+    if reference_mode not in ("auto", "paired", "broadcast"):
+        raise ValueError(
+            f"reference_mode must be 'auto', 'paired', or 'broadcast', got {reference_mode!r}."
+        )
 
     codes, _ = encode_uint8(sequences, expected_length=model.seq_length, allow_ambiguous=False)
     out_dtype = np.dtype(dtype)
     n_q, seq_len = codes.shape
     if n_q == 0:
-        return np.empty((0, 4, seq_len), dtype=out_dtype)
+        empty = np.empty((0, 4, seq_len), dtype=out_dtype)
+        return (empty, empty.copy()) if mode == "both" else empty
 
     ref_codes_3d = _resolve_reference_codes(
-        reference, codes, n_shuffles=n_shuffles, random_state=random_state
+        reference,
+        codes,
+        reference_mode=reference_mode,
+        n_shuffles=n_shuffles,
+        random_state=random_state,
     )
     n_work = n_q * ref_codes_3d.shape[1] if ref_codes_3d is not None else n_q
     resolved = _resolve_attr_backend(model, backend, n_work)
@@ -2248,9 +2284,44 @@ def explain(
     if mode == "hypothetical":
         return hyp.astype(out_dtype, copy=False)
 
-    # mode == "importance": keep only the present nucleotide at each position
+    # mode == "importance" or "both": keep only the present nucleotide at each position
     imp = np.zeros_like(hyp)
     row_idx = np.arange(n_q)[:, None]
     p_idx = np.arange(seq_len)[None, :]
     imp[row_idx, codes, p_idx] = hyp[row_idx, codes, p_idx]
+    if mode == "both":
+        return imp.astype(out_dtype, copy=False), hyp.astype(out_dtype, copy=False)
     return imp.astype(out_dtype, copy=False)
+
+
+def explain_variants(
+    model: HarpeSVR,
+    wt_sequences: str | Sequence[str] | np.ndarray,
+    alt_sequences: Sequence[str] | np.ndarray,
+    *,
+    mode: ExplainMode = "importance",
+    backend: BackendName = "auto",
+    space: AttrSpace = "output",
+    dtype: str | np.dtype | type = np.float64,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Decompose ``f(alt) - f(wt)`` across mutated positions via exact DeepLIFT.
+
+    ``wt_sequences`` may be a single DNA string (or 1D code array) broadcast to all
+    ``alt_sequences``, or a paired sequence collection of the exact same length as
+    ``alt_sequences``. Unmutated positions receive identically ``0.0`` importance,
+    and for single-base mutants the mutated base importance equals the exact ISM delta.
+    """
+    is_single_wt = isinstance(wt_sequences, str) or (
+        isinstance(wt_sequences, np.ndarray) and wt_sequences.ndim == 1
+    )
+    ref_mode: ReferenceMode = "broadcast" if is_single_wt else "paired"
+    return explain(
+        model,
+        alt_sequences,
+        mode=mode,
+        reference=wt_sequences,
+        reference_mode=ref_mode,
+        backend=backend,
+        space=space,
+        dtype=dtype,
+    )
