@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import gzip
+import heapq
+import json
 import sys
 import time
 from collections.abc import Iterator
@@ -14,11 +16,12 @@ import click
 import numpy as np
 
 from harpe_svr.backends import cupy_available
+from harpe_svr.encoding import encode_uint8
 from harpe_svr.hub import default_cache_dir, download_all, ensure_model, load_model
 from harpe_svr.io import from_r_e1071, from_sklearn_joblib, save_model
-from harpe_svr.model import score_promoters
+from harpe_svr.model import HarpeSVR, score_promoters
 from harpe_svr.registry import list_models
-from harpe_svr.training import cuml_available, train_svr
+from harpe_svr.training import cuml_available, grid_search_svr, train_svr
 
 
 def _open_text(path: Path) -> TextIO:
@@ -28,6 +31,26 @@ def _open_text(path: Path) -> TextIO:
     if magic == b"\x1f\x8b":
         return gzip.open(path, "rt", encoding="utf-8", newline="")
     return path.open("r", encoding="utf-8", newline="")
+
+
+def _open_input(source: str) -> tuple[TextIO, bool]:
+    """Open a path (plain or ``.gz``) or ``'-'`` (stdin); returns ``(fh, should_close)``."""
+    if source == "-":
+        return sys.stdin, False
+    path = Path(source)
+    if not path.is_file():
+        raise click.ClickException(f"Input file not found: {source}")
+    return _open_text(path), True
+
+
+def _open_output(output_path: Path | None) -> tuple[TextIO, bool]:
+    """Open an output path (plain or ``.gz``) or stdout; returns ``(fh, should_close)``."""
+    if output_path is None or str(output_path) == "-":
+        return sys.stdout, False
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.suffix.lower() == ".gz":
+        return gzip.open(output_path, "wt", encoding="utf-8", newline=""), True
+    return output_path.open("w", encoding="utf-8", newline=""), True
 
 
 def _is_fasta(path: Path) -> bool:
@@ -40,31 +63,47 @@ def _is_fasta(path: Path) -> bool:
     return False
 
 
-def _iter_fasta(path: Path) -> Iterator[tuple[str, str]]:
-    """Stream ``(seq_id, seq)`` records from a plain or gzipped FASTA one record at a time."""
+def _iter_fasta_fh(fh: TextIO, *, first_line: str | None = None) -> Iterator[tuple[str, str]]:
+    """Stream ``(seq_id, seq)`` records from an open FASTA text handle."""
     name: str | None = None
     chunks: list[str] = []
+
+    def _lines() -> Iterator[str]:
+        if first_line is not None:
+            yield first_line
+        yield from fh
+
+    for raw_line in _lines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            if name is not None:
+                yield name, "".join(chunks)
+            header = line[1:].strip()
+            name = header.split()[0] if header else "unnamed"
+            chunks = []
+        else:
+            if name is None:
+                raise click.ClickException("Invalid FASTA input: sequence data precedes '>' header.")
+            chunks.append(line)
+    if name is not None:
+        yield name, "".join(chunks)
+
+
+def _iter_fasta(path: Path) -> Iterator[tuple[str, str]]:
+    """Stream ``(seq_id, seq)`` records from a plain or gzipped FASTA one record at a time."""
     with _open_text(path) as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith(">"):
-                if name is not None:
-                    yield name, "".join(chunks)
-                name = line[1:].split()[0]
-                chunks = []
-            else:
-                chunks.append(line)
-        if name is not None:
-            yield name, "".join(chunks)
+        yield from _iter_fasta_fh(fh)
 
 
 def _read_fasta(path: Path) -> list[tuple[str, str]]:
     return list(_iter_fasta(path))
 
 
-def _read_table(path: Path, seq_col: str, has_header: bool) -> tuple[list[str], list[list[str]], int]:
+def _read_table(
+    path: Path, seq_col: str, has_header: bool
+) -> tuple[list[str], list[list[str]], int]:
     """Read a TSV, single-column sequence file, or FASTA (plain or ``.gz``)."""
     if _is_fasta(path):
         records = _read_fasta(path)
@@ -87,6 +126,125 @@ def _read_table(path: Path, seq_col: str, has_header: bool) -> tuple[list[str], 
         data_rows = rows
         col_idx = 0
     return header, data_rows, col_idx
+
+
+def _extract_seq_ids(header: list[str], rows: list[list[str]], col_idx: int) -> tuple[list[str], bool]:
+    """Return ``(seq_ids, has_explicit_ids)`` from table header/rows."""
+    for candidate in ("seq_id", "id", "name"):
+        if candidate in header and header.index(candidate) != col_idx:
+            id_idx = header.index(candidate)
+            return [row[id_idx].strip() if id_idx < len(row) else str(i) for i, row in enumerate(rows)], True
+    return [str(i) for i in range(len(rows))], False
+
+
+def _stream_table_chunks(
+    source: str,
+    seq_col: str,
+    has_header: bool,
+    chunk_size: int,
+) -> tuple[list[str], int, Iterator[list[list[str]]], TextIO, bool]:
+    """Open input (file, ``.gz``, or ``'-'``) and prepare streaming row chunks."""
+    if chunk_size <= 0:
+        raise click.ClickException("chunk-size must be a positive integer.")
+    fh, should_close = _open_input(source)
+    first_line: str | None = None
+    for raw in fh:
+        if raw.strip():
+            first_line = raw
+            break
+
+    if first_line is None:
+        header = [seq_col] if has_header else ["sequence"]
+        return header, 0, iter(()), fh, should_close
+
+    if first_line.lstrip().startswith(">"):
+        def _fasta_chunks() -> Iterator[list[list[str]]]:
+            buf: list[list[str]] = []
+            for name, seq in _iter_fasta_fh(fh, first_line=first_line):
+                buf.append([name, seq])
+                if len(buf) >= chunk_size:
+                    yield buf
+                    buf = []
+            if buf:
+                yield buf
+
+        return ["seq_id", "sequence"], 1, _fasta_chunks(), fh, should_close
+
+    first_row = next(csv.reader([first_line], delimiter="\t"))
+    if has_header:
+        header = first_row
+        if seq_col not in header:
+            if should_close:
+                fh.close()
+            raise click.ClickException(
+                f"Column {seq_col!r} not found in {source}. Available columns: {header}"
+            )
+        col_idx = header.index(seq_col)
+        seed_rows: list[list[str]] = []
+    else:
+        header = ["sequence"] + [f"col{i}" for i in range(1, len(first_row))]
+        col_idx = 0
+        seed_rows = [first_row]
+
+    def _tsv_chunks() -> Iterator[list[list[str]]]:
+        buf: list[list[str]] = list(seed_rows)
+        reader = csv.reader(fh, delimiter="\t")
+        for row in reader:
+            if not row or not any(cell.strip() for cell in row):
+                continue
+            buf.append(row)
+            if len(buf) >= chunk_size:
+                yield buf
+                buf = []
+        if buf:
+            yield buf
+
+    return header, col_idx, _tsv_chunks(), fh, should_close
+
+
+def _maybe_build_lut(model: HarpeSVR, use_lut: bool, dtype: str) -> None:
+    if not use_lut or model.has_lut:
+        return
+    if model.seq_length > 12:
+        raise click.ClickException(
+            f"--lut requires seq_length <= 12, but {model.name} has seq_length={model.seq_length}."
+        )
+    model.build_lut(dtype=dtype)
+
+
+def _parse_float_list(raw: str, flag_name: str) -> list[float]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise click.ClickException(f"{flag_name} must contain at least one numeric value.")
+    try:
+        return [float(p) for p in parts]
+    except ValueError as exc:
+        raise click.ClickException(f"Invalid float in {flag_name}: {raw!r}") from exc
+
+
+def _onehot_3d(codes: np.ndarray) -> np.ndarray:
+    """Convert ``uint8[N, L]`` codes to TF-MoDISco ``uint8[N, 4, L]`` one-hot array."""
+    n, seq_len = codes.shape
+    oh = np.zeros((n, 4, seq_len), dtype=np.uint8)
+    if n > 0:
+        oh[np.arange(n)[:, None], codes, np.arange(seq_len)[None, :]] = 1
+    return oh
+
+
+def _resolve_cli_reference(
+    reference: str, seq_col: str, has_header: bool
+) -> str | list[str]:
+    """Resolve CLI ``--reference`` to 'uniform', 'dinuc_shuffle', a DNA string, or file sequences."""
+    if reference in ("uniform", "dinuc_shuffle"):
+        return reference
+    ref_path = Path(reference)
+    if ref_path.is_file():
+        _, ref_rows, ref_col_idx = _read_table(ref_path, seq_col=seq_col, has_header=has_header)
+        ref_seqs = [row[ref_col_idx].strip().upper() for row in ref_rows]
+        if not ref_seqs:
+            raise click.ClickException(f"Reference file {ref_path} contains no sequences.")
+        return ref_seqs
+    return reference.strip().upper()
 
 
 @click.group()
@@ -119,6 +277,58 @@ def cmd_list(cache_dir: Path | None) -> None:
         f"cupy={'yes' if cupy_available() else 'no'}, "
         f"cuml={'yes' if cuml_available() else 'no'}"
     )
+
+
+@main.command("info")
+@click.argument("model_ref")
+@click.option("--cache-dir", type=click.Path(path_type=Path), default=None, help="Cache directory.")
+@click.option("--json", "as_json", is_flag=True, help="Emit model metadata as JSON.")
+def cmd_info(model_ref: str, cache_dir: Path | None, as_json: bool) -> None:
+    """Inspect metadata, parameters, and baseline score of a HARPE-SVR model."""
+    model = load_model(model_ref, cache_dir=cache_dir)
+    base_out = model.baseline_score(space="output")
+    base_lin = model.baseline_score(space="linear")
+    info = {
+        "name": model.name,
+        "n_support": model.n_support,
+        "seq_length": model.seq_length,
+        "encoding": model.encoding,
+        "gamma": model.gamma,
+        "intercept": model.intercept,
+        "y_center": model.y_center,
+        "y_scale": model.y_scale,
+        "target_transform": model.target_transform,
+        "tss_start": model.tss_start,
+        "tss_end": model.tss_end,
+        "has_lut": model.has_lut,
+        "baseline_score": base_out,
+        "baseline_score_linear": base_lin,
+        "metadata": model.metadata,
+    }
+    if as_json:
+        click.echo(json.dumps(info, indent=2, sort_keys=True))
+        return
+
+    tss_str = (
+        f"{model.tss_start:+d}..{model.tss_end:+d}"
+        if model.tss_start is not None and model.tss_end is not None
+        else "unspecified"
+    )
+    click.echo(f"Model:            {model.name}")
+    click.echo(f"Support vectors:  {model.n_support:,}")
+    click.echo(f"Sequence length:  {model.seq_length} nt")
+    click.echo(f"Encoding:         {model.encoding}")
+    click.echo(f"TSS window:       {tss_str}")
+    click.echo(f"Target transform: {model.target_transform}")
+    click.echo(f"Gamma:            {model.gamma:g}")
+    click.echo(f"Intercept:        {model.intercept:.6f}")
+    if model.y_scale != 1.0 or model.y_center != 0.0:
+        click.echo(f"Y scaling:        center={model.y_center:.6f}, scale={model.y_scale:.6f}")
+    click.echo(f"Baseline score:   {base_out:.6f}" + (f" (linear: {base_lin:.6f})" if model.target_transform != "none" else ""))
+    click.echo(f"Embedded LUT:     {'yes' if model.has_lut else 'no'}")
+    for key, val in model.metadata.items():
+        if val is not None:
+            click.echo(f"  {key}: {val}")
 
 
 @main.command("download")
@@ -191,8 +401,21 @@ def cmd_convert(
 
 @main.command("score")
 @click.option("-m", "--model", "model_ref", required=True, help="Official model name/alias or path.")
-@click.option("-i", "--input", "input_path", required=True, type=click.Path(exists=True, path_type=Path))
-@click.option("-o", "--output", "output_path", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "-i",
+    "--input",
+    "input_source",
+    required=True,
+    help="Input TSV, plain list, or FASTA (plain, .gz, or '-' for stdin).",
+)
+@click.option(
+    "-o",
+    "--output",
+    "output_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output TSV path (plain or .gz; defaults to stdout).",
+)
 @click.option("-s", "--seq-col", default="sequence", show_default=True, help="Sequence column name.")
 @click.option("--no-header", is_flag=True, help="Input file has no header (one sequence per line).")
 @click.option(
@@ -202,57 +425,88 @@ def cmd_convert(
     show_default=True,
 )
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64", show_default=True)
+@click.option("--lut", "use_lut", is_flag=True, help="Auto-build exhaustive 4^L LUT (L <= 12) for O(1) scoring.")
 @click.option("--allow-ambiguous", is_flag=True, help="Return NaN for sequences containing N.")
 @click.option("--round", "round_digits", type=int, default=None, help="Round scores to N decimals.")
+@click.option("--chunk-size", type=int, default=100_000, show_default=True, help="Rows scored per streaming chunk.")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
 def cmd_score(
     model_ref: str,
-    input_path: Path,
+    input_source: str,
     output_path: Path | None,
     seq_col: str,
     no_header: bool,
     backend: str,
     dtype: str,
+    use_lut: bool,
     allow_ambiguous: bool,
     round_digits: int | None,
+    chunk_size: int,
     cache_dir: Path | None,
 ) -> None:
-    """Score fixed-length DNA sequences (TSV, plain list, or FASTA; plain or .gz)."""
+    """Score fixed-length DNA sequences in streaming chunks (TSV, plain list, FASTA, or stdin)."""
     model = load_model(model_ref, cache_dir=cache_dir)
-    header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
-    seqs = [row[col_idx].strip() for row in rows]
-    scores = model.predict(
-        seqs,
-        backend=backend,  # type: ignore[arg-type]
-        dtype=dtype,
-        allow_ambiguous=allow_ambiguous,
-        round_digits=round_digits,
-    )
+    _maybe_build_lut(model, use_lut, dtype)
+    eff_backend = "lut" if use_lut and backend == "auto" else backend
 
-    out_fh = output_path.open("w", encoding="utf-8", newline="") if output_path else sys.stdout
+    header, col_idx, chunks, in_fh, close_in = _stream_table_chunks(
+        input_source, seq_col=seq_col, has_header=not no_header, chunk_size=chunk_size
+    )
+    out_fh, close_out = _open_output(output_path)
     try:
         writer = csv.writer(out_fh, delimiter="\t")
         writer.writerow(header + ["SVR_score"])
-        for row, score in zip(rows, scores):
-            val = "NaN" if np.isnan(score) else (
-                f"{score:.{round_digits}f}" if round_digits is not None else f"{score:.6f}"
+        row_offset = 0
+        for rows in chunks:
+            seqs: list[str] = []
+            for local_idx, row in enumerate(rows):
+                if col_idx >= len(row):
+                    raise click.ClickException(
+                        f"Row {row_offset + local_idx + 1} has only {len(row)} columns "
+                        f"(expected index {col_idx})."
+                    )
+                seqs.append(row[col_idx].strip())
+            scores = model.predict(
+                seqs,
+                backend=eff_backend,  # type: ignore[arg-type]
+                dtype=dtype,
+                allow_ambiguous=allow_ambiguous,
+                round_digits=round_digits,
             )
-            writer.writerow(row + [val])
+            for row, score in zip(rows, scores):
+                val = (
+                    "NaN"
+                    if np.isnan(score)
+                    else (f"{score:.{round_digits}f}" if round_digits is not None else f"{score:.6f}")
+                )
+                writer.writerow(row + [val])
+            row_offset += len(rows)
     finally:
-        if output_path:
+        if close_in:
+            in_fh.close()
+        if close_out:
             out_fh.close()
 
 
 @main.command("promoters")
 @click.option("-i", "--input", "input_path", required=True, type=click.Path(exists=True, path_type=Path))
-@click.option("-o", "--output", "output_path", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "-o",
+    "--output",
+    "output_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output TSV path (plain or .gz; defaults to stdout).",
+)
 @click.option("--tss-offset", required=True, type=int, help="0-based index of the +1 TSS in each sequence.")
 @click.option("-m", "--model", "model_refs", multiple=True, required=True, help="Model(s) to score.")
 @click.option("-s", "--seq-col", default="sequence", show_default=True)
 @click.option("--no-header", is_flag=True)
 @click.option("--backend", type=click.Choice(["auto", "numba", "cupy", "lut"]), default="auto")
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64")
+@click.option("--lut", "use_lut", is_flag=True, help="Auto-build LUT for any model with L <= 12.")
 @click.option("--allow-ambiguous", is_flag=True)
+@click.option("--round", "round_digits", type=int, default=None, help="Round scores to N decimals.")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
 def cmd_promoters(
     input_path: Path,
@@ -263,11 +517,18 @@ def cmd_promoters(
     no_header: bool,
     backend: str,
     dtype: str,
+    use_lut: bool,
     allow_ambiguous: bool,
+    round_digits: int | None,
     cache_dir: Path | None,
 ) -> None:
     """Score aligned promoter sequences (TSV or FASTA; plain or .gz) across TSS-anchored models."""
     models = {ref: load_model(ref, cache_dir=cache_dir) for ref in model_refs}
+    if use_lut:
+        for m in models.values():
+            if m.seq_length <= 12 and not m.has_lut:
+                m.build_lut(dtype=dtype)
+
     header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
     seqs = [row[col_idx].strip() for row in rows]
     scored = score_promoters(
@@ -277,30 +538,60 @@ def cmd_promoters(
         backend=backend,  # type: ignore[arg-type]
         dtype=dtype,
         allow_ambiguous=allow_ambiguous,
+        round_digits=round_digits,
     )
 
-    out_fh = output_path.open("w", encoding="utf-8", newline="") if output_path else sys.stdout
+    out_fh, close_out = _open_output(output_path)
     try:
         writer = csv.writer(out_fh, delimiter="\t")
         writer.writerow(header + list(models.keys()))
         for idx, row in enumerate(rows):
             vals = [
-                "NaN" if np.isnan(scored[k][idx]) else f"{scored[k][idx]:.6f}"
+                "NaN"
+                if np.isnan(scored[k][idx])
+                else (
+                    f"{scored[k][idx]:.{round_digits}f}"
+                    if round_digits is not None
+                    else f"{scored[k][idx]:.6f}"
+                )
                 for k in models
             ]
             writer.writerow(row + vals)
     finally:
-        if output_path:
+        if close_out:
             out_fh.close()
 
 
 @main.command("scan")
 @click.option("-m", "--model", "model_ref", required=True, help="Official model name/alias or path.")
 @click.option("-i", "--input", "fasta_path", required=True, type=click.Path(exists=True, path_type=Path))
-@click.option("-o", "--output", "output_path", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "-o",
+    "--output",
+    "output_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output path (plain or .gz; defaults to stdout).",
+)
 @click.option("--stride", type=int, default=1, show_default=True)
 @click.option("--strand", type=click.Choice(["+", "-", "both"]), default="+", show_default=True)
 @click.option("--min-score", type=float, default=None, help="Only emit windows with score >= min-score.")
+@click.option(
+    "--top-k",
+    type=int,
+    default=None,
+    help="Emit only the top-K highest-scoring windows per sequence.",
+)
+@click.option(
+    "--format",
+    "out_format",
+    type=click.Choice(["tsv", "bed", "bedgraph"]),
+    default="tsv",
+    show_default=True,
+    help="Output format: headered TSV, headerless BED6, or headerless bedGraph.",
+)
+@click.option("--lut", "use_lut", is_flag=True, help="Auto-build exhaustive 4^L LUT (L <= 12).")
+@click.option("--chunk-size", type=int, default=500_000, show_default=True)
 @click.option("--backend", type=click.Choice(["auto", "numba", "cupy", "lut"]), default="auto")
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float32", show_default=True)
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
@@ -311,35 +602,214 @@ def cmd_scan(
     stride: int,
     strand: str,
     min_score: float | None,
+    top_k: int | None,
+    out_format: str,
+    use_lut: bool,
+    chunk_size: int,
     backend: str,
     dtype: str,
     cache_dir: Path | None,
 ) -> None:
-    """Scan FASTA sequences (plain or .gz) with sliding windows and emit BED-like TSV intervals."""
+    """Scan FASTA sequences (plain or .gz) with sliding windows and emit TSV, BED6, or bedGraph."""
+    if not _is_fasta(fasta_path):
+        raise click.ClickException(
+            f"{fasta_path} does not appear to be a FASTA file (expected leading '>' header)."
+        )
+    if out_format == "bedgraph" and strand == "both":
+        raise click.ClickException(
+            "--format bedgraph requires --strand '+' or '-' (bedGraph represents a single track)."
+        )
+    if top_k is not None and top_k <= 0:
+        raise click.ClickException("--top-k must be a positive integer.")
+
     model = load_model(model_ref, cache_dir=cache_dir)
+    _maybe_build_lut(model, use_lut, dtype)
+    eff_backend = "lut" if use_lut and backend == "auto" else backend
     seq_len = model.seq_length
 
-    out_fh = output_path.open("w", encoding="utf-8", newline="") if output_path else sys.stdout
+    def _emit_row(writer: csv.writer, seq_id: str, pos: int, st: str, sc: float) -> None:
+        if out_format == "tsv":
+            writer.writerow([seq_id, pos, pos + seq_len, st, f"{sc:.6f}"])
+        elif out_format == "bed":
+            writer.writerow([seq_id, pos, pos + seq_len, model.name, f"{sc:.6f}", st])
+        else:
+            writer.writerow([seq_id, pos, pos + seq_len, f"{sc:.6f}"])
+
+    out_fh, close_out = _open_output(output_path)
     try:
         writer = csv.writer(out_fh, delimiter="\t")
-        writer.writerow(["seq_id", "start", "end", "strand", "SVR_score"])
+        if out_format == "tsv":
+            writer.writerow(["seq_id", "start", "end", "strand", "SVR_score"])
         for seq_id, seq in _iter_fasta(fasta_path):
+            heap: list[tuple[float, int, str]] = []
             for st, positions, scores in model.iter_scan(
                 seq,
                 stride=stride,
                 strand=strand,  # type: ignore[arg-type]
-                backend=backend,  # type: ignore[arg-type]
+                backend=eff_backend,  # type: ignore[arg-type]
                 dtype=dtype,
+                chunk_size=chunk_size,
             ):
                 keep = np.isfinite(scores)
                 if min_score is not None:
                     keep &= scores >= min_score
                 if not np.any(keep):
                     continue
-                for pos, sc in zip(positions[keep].tolist(), scores[keep].tolist()):
-                    writer.writerow([seq_id, pos, pos + seq_len, st, f"{sc:.6f}"])
+                kept_pos = positions[keep]
+                kept_sc = scores[keep]
+                if top_k is None:
+                    for pos, sc in zip(kept_pos.tolist(), kept_sc.tolist()):
+                        _emit_row(writer, seq_id, pos, st, sc)
+                else:
+                    if kept_sc.shape[0] > top_k:
+                        top_idx = np.argpartition(kept_sc, -top_k)[-top_k:]
+                        kept_pos = kept_pos[top_idx]
+                        kept_sc = kept_sc[top_idx]
+                    for pos, sc in zip(kept_pos.tolist(), kept_sc.tolist()):
+                        item = (float(sc), int(pos), st)
+                        if len(heap) < top_k:
+                            heapq.heappush(heap, item)
+                        elif item[0] > heap[0][0]:
+                            heapq.heapreplace(heap, item)
+            if top_k is not None and heap:
+                for sc, pos, st in sorted(heap, key=lambda x: (-x[0], x[1], x[2])):
+                    _emit_row(writer, seq_id, pos, st, sc)
     finally:
-        if output_path:
+        if close_out:
+            out_fh.close()
+
+
+@main.command("variants")
+@click.option("-m", "--model", "model_ref", required=True, help="Official model name/alias or path.")
+@click.option("-i", "--input", "input_path", required=True, type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "-o",
+    "--output",
+    "output_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output TSV path (plain or .gz; defaults to stdout).",
+)
+@click.option(
+    "--wt",
+    "wt_seq",
+    type=str,
+    default=None,
+    help="Single wild-type DNA sequence broadcast against all alternate sequences.",
+)
+@click.option("--wt-col", default="wt", show_default=True, help="WT sequence column (when --wt is omitted).")
+@click.option("--alt-col", default="alt", show_default=True, help="Alternate sequence column.")
+@click.option("--no-header", is_flag=True, help="Input file has no header (alt-only with --wt, or wt\\talt).")
+@click.option("--backend", type=click.Choice(["auto", "numba", "cupy", "lut"]), default="auto")
+@click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64", show_default=True)
+@click.option("--allow-ambiguous", is_flag=True, help="Return NaN for variants containing non-ACGT bases.")
+@click.option("--round", "round_digits", type=int, default=None, help="Round scores to N decimals.")
+@click.option(
+    "--explain-out",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional .npz path to save exact WT-vs-Alt DeepLIFT attributions [N, 4, L].",
+)
+@click.option("--space", type=click.Choice(["output", "linear"]), default="output", show_default=True)
+@click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
+def cmd_variants(
+    model_ref: str,
+    input_path: Path,
+    output_path: Path | None,
+    wt_seq: str | None,
+    wt_col: str,
+    alt_col: str,
+    no_header: bool,
+    backend: str,
+    dtype: str,
+    allow_ambiguous: bool,
+    round_digits: int | None,
+    explain_out: Path | None,
+    space: str,
+    cache_dir: Path | None,
+) -> None:
+    """Score (and optionally attribute) wild-type vs. alternate sequence variants."""
+    model = load_model(model_ref, cache_dir=cache_dir)
+
+    if wt_seq is not None:
+        header, rows, alt_idx = _read_table(input_path, seq_col=alt_col, has_header=not no_header)
+        alt_seqs = [row[alt_idx].strip().upper() for row in rows]
+        wt_input: str | list[str] = wt_seq.strip().upper()
+        seq_ids, _ = _extract_seq_ids(header, rows, alt_idx)
+    else:
+        if _is_fasta(input_path):
+            raise click.ClickException(
+                "FASTA input for 'variants' requires --wt <WT_SEQUENCE>."
+            )
+        with _open_text(input_path) as fh:
+            raw_rows = [r for r in csv.reader(fh, delimiter="\t") if r and any(c.strip() for c in r)]
+        if not raw_rows:
+            header, rows, wt_idx, alt_idx = [wt_col, alt_col], [], 0, 1
+        elif not no_header:
+            header = raw_rows[0]
+            rows = raw_rows[1:]
+            if wt_col not in header or alt_col not in header:
+                raise click.ClickException(
+                    f"Expected columns {wt_col!r} and {alt_col!r}; found {header}."
+                )
+            wt_idx = header.index(wt_col)
+            alt_idx = header.index(alt_col)
+        else:
+            if len(raw_rows[0]) < 2:
+                raise click.ClickException(
+                    "Headerless variant table without --wt must have at least 2 columns (wt\\talt)."
+                )
+            header = ["wt", "alt"] + [f"col{i}" for i in range(2, len(raw_rows[0]))]
+            rows = raw_rows
+            wt_idx, alt_idx = 0, 1
+        wt_input = [row[wt_idx].strip().upper() for row in rows]
+        alt_seqs = [row[alt_idx].strip().upper() for row in rows]
+        seq_ids, _ = _extract_seq_ids(header, rows, alt_idx)
+
+    res = model.score_variants(
+        wt_input,
+        alt_seqs,
+        backend=backend,  # type: ignore[arg-type]
+        dtype=dtype,
+        allow_ambiguous=allow_ambiguous,
+        round_digits=round_digits,
+    )
+
+    if explain_out is not None:
+        attr = model.explain_variants(
+            wt_input,
+            alt_seqs,
+            mode="importance",
+            backend=backend,  # type: ignore[arg-type]
+            space=space,  # type: ignore[arg-type]
+            dtype=dtype,
+        )
+        explain_out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            explain_out,
+            attributions=attr,
+            wt_sequences=np.asarray([wt_input] * len(alt_seqs) if isinstance(wt_input, str) else wt_input),
+            alt_sequences=np.asarray(alt_seqs),
+            seq_ids=np.asarray(seq_ids),
+            wt_scores=res["wt"],
+            alt_scores=res["alt"],
+            delta_scores=res["delta"],
+        )
+
+    out_fh, close_out = _open_output(output_path)
+    try:
+        writer = csv.writer(out_fh, delimiter="\t")
+        writer.writerow(header + ["wt_score", "alt_score", "delta_score"])
+        for row, wt_s, alt_s, d_s in zip(rows, res["wt"], res["alt"], res["delta"]):
+            vals = [
+                "NaN"
+                if np.isnan(v)
+                else (f"{v:.{round_digits}f}" if round_digits is not None else f"{v:.6f}")
+                for v in (wt_s, alt_s, d_s)
+            ]
+            writer.writerow(row + vals)
+    finally:
+        if close_out:
             out_fh.close()
 
 
@@ -358,8 +828,17 @@ def cmd_scan(
 @click.option("--C", "c_val", type=float, default=10.0, show_default=True)
 @click.option("--gamma", type=float, default=0.1, show_default=True)
 @click.option("--epsilon", type=float, default=0.5, show_default=True)
+@click.option("--scale-y", is_flag=True, help="Standardize targets before fitting sklearn/cuml SVR.")
+@click.option("--cache-size", type=float, default=2000.0, show_default=True, help="Kernel cache size (MB) for SVR.")
 @click.option("--n-landmarks", type=int, default=8192, show_default=True, help="Landmarks for nystrom.")
 @click.option("--alpha", type=float, default=1.0, show_default=True, help="L2 regularization for nystrom.")
+@click.option(
+    "--landmark-strategy",
+    type=click.Choice(["stratified", "random"]),
+    default="stratified",
+    show_default=True,
+)
+@click.option("--chunk-size", type=int, default=8192, show_default=True, help="Chunk size for nystrom Gram blocks.")
 @click.option(
     "--target-transform",
     type=click.Choice(["none", "log1p"]),
@@ -380,6 +859,11 @@ def cmd_scan(
     show_default=True,
     help="Use CuPy GPU for Nyström training when available.",
 )
+@click.option("--grid-search", is_flag=True, help="Run hyperparameter grid search over validation R².")
+@click.option("--gammas", default="0.05,0.1,0.2", show_default=True, help="Comma-separated gamma grid.")
+@click.option("--C-values", "c_values", default="1.0,10.0,100.0", show_default=True, help="Comma-separated C grid.")
+@click.option("--epsilons", default="0.1,0.5", show_default=True, help="Comma-separated epsilon grid.")
+@click.option("--alphas", default="0.1,1.0,10.0", show_default=True, help="Comma-separated alpha grid (nystrom).")
 @click.option("--tss-start", type=int, default=None)
 @click.option("--tss-end", type=int, default=None)
 @click.option("--name", type=str, default="custom_harpe_svr", show_default=True)
@@ -394,12 +878,21 @@ def cmd_train(
     c_val: float,
     gamma: float,
     epsilon: float,
+    scale_y: bool,
+    cache_size: float,
     n_landmarks: int,
     alpha: float,
+    landmark_strategy: str,
+    chunk_size: int,
     target_transform: str,
     val_fraction: float,
     stratify_bins: int | None,
     use_gpu: bool,
+    grid_search: bool,
+    gammas: str,
+    c_values: str,
+    epsilons: str,
+    alphas: str,
     tss_start: int | None,
     tss_end: int | None,
     name: str,
@@ -415,28 +908,62 @@ def cmd_train(
         seqs: list[str] = []
         targets: list[float] = []
         for row in reader:
-            seqs.append(row[seq_col].strip())
-            targets.append(float(row[target_col]))
+            raw_seq = (row.get(seq_col) or "").strip()
+            raw_tgt = (row.get(target_col) or "").strip()
+            if not raw_seq and not raw_tgt:
+                continue
+            seqs.append(raw_seq)
+            targets.append(float(raw_tgt))
 
-    res = train_svr(
-        seqs,
-        targets,
-        backend=backend,  # type: ignore[arg-type]
-        encoding=encoding,  # type: ignore[arg-type]
-        C=c_val,
-        gamma=gamma,
-        epsilon=epsilon,
-        n_landmarks=n_landmarks,
-        alpha=alpha,
-        target_transform=target_transform,  # type: ignore[arg-type]
-        val_fraction=val_fraction,
-        stratify_bins=stratify_bins,
-        use_gpu=use_gpu,
-        random_state=seed,
-        tss_start=tss_start,
-        tss_end=tss_end,
-        name=name,
-    )
+    if grid_search:
+        res, table = grid_search_svr(
+            seqs,
+            targets,
+            backend=backend,  # type: ignore[arg-type]
+            encoding=encoding,  # type: ignore[arg-type]
+            gammas=_parse_float_list(gammas, "--gammas"),
+            C_values=_parse_float_list(c_values, "--C-values"),
+            epsilons=_parse_float_list(epsilons, "--epsilons"),
+            alphas=_parse_float_list(alphas, "--alphas"),
+            n_landmarks=n_landmarks,
+            landmark_strategy=landmark_strategy,  # type: ignore[arg-type]
+            chunk_size=chunk_size,
+            use_gpu=use_gpu,
+            scale_y=scale_y,
+            target_transform=target_transform,  # type: ignore[arg-type]
+            cache_size=cache_size,
+            val_fraction=val_fraction,
+            stratify_bins=stratify_bins,
+            random_state=seed,
+            tss_start=tss_start,
+            tss_end=tss_end,
+            name=name,
+        )
+        click.echo(f"Grid search evaluated {len(table)} configurations; best params={res.params}")
+    else:
+        res = train_svr(
+            seqs,
+            targets,
+            backend=backend,  # type: ignore[arg-type]
+            encoding=encoding,  # type: ignore[arg-type]
+            C=c_val,
+            gamma=gamma,
+            epsilon=epsilon,
+            scale_y=scale_y,
+            cache_size=cache_size,
+            n_landmarks=n_landmarks,
+            alpha=alpha,
+            landmark_strategy=landmark_strategy,  # type: ignore[arg-type]
+            chunk_size=chunk_size,
+            target_transform=target_transform,  # type: ignore[arg-type]
+            val_fraction=val_fraction,
+            stratify_bins=stratify_bins,
+            use_gpu=use_gpu,
+            random_state=seed,
+            tss_start=tss_start,
+            tss_end=tss_end,
+            name=name,
+        )
     out = res.model.save(output_path)
     msg = (
         f"Trained {res.model.name} with backend={res.backend} in {res.fit_seconds:.2f}s "
@@ -455,9 +982,20 @@ def cmd_train(
 @click.option("-m", "--model", "model_ref", required=True, help="Official model name/alias or path.")
 @click.option("-n", "--n-seqs", type=int, default=10000, show_default=True)
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float32", show_default=True)
+@click.option("--lut", "bench_lut", is_flag=True, help="Also benchmark exhaustive LUT build & lookup (L <= 12).")
+@click.option("--explain", "bench_explain", is_flag=True, help="Also benchmark single-pass explain() (100 seqs).")
+@click.option("--ism", "bench_ism", is_flag=True, help="Also benchmark single-pass ism() (100 seqs).")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
-def cmd_benchmark(model_ref: str, n_seqs: int, dtype: str, cache_dir: Path | None) -> None:
-    """Benchmark available inference backends on random DNA sequences."""
+def cmd_benchmark(
+    model_ref: str,
+    n_seqs: int,
+    dtype: str,
+    bench_lut: bool,
+    bench_explain: bool,
+    bench_ism: bool,
+    cache_dir: Path | None,
+) -> None:
+    """Benchmark available inference (and optional LUT / explain / ISM) backends."""
     model = load_model(model_ref, cache_dir=cache_dir)
     rng = np.random.default_rng(0)
     codes = rng.integers(0, 4, size=(n_seqs, model.seq_length), dtype=np.uint8)
@@ -472,7 +1010,6 @@ def cmd_benchmark(model_ref: str, n_seqs: int, dtype: str, cache_dir: Path | Non
     )
     ref_scores = None
     for b in backends:
-        # Warmup
         _ = model.predict(codes[: min(64, n_seqs)], backend=b, dtype=dtype, deduplicate=False)  # type: ignore[arg-type]
         t0 = time.perf_counter()
         scores = model.predict(codes, backend=b, dtype=dtype, deduplicate=False)  # type: ignore[arg-type]
@@ -485,6 +1022,54 @@ def cmd_benchmark(model_ref: str, n_seqs: int, dtype: str, cache_dir: Path | Non
             diff_str = f"max_diff={max_diff:.2e}"
         click.echo(f"  {b:<8}: {dt * 1000:8.2f} ms  ({n_seqs / dt:12,.0f} seqs/s)  [{diff_str}]")
 
+    if bench_lut:
+        if model.seq_length > 12:
+            click.echo(f"  lut     : skipped (seq_length={model.seq_length} > 12)")
+        else:
+            t0 = time.perf_counter()
+            model.build_lut(dtype=dtype)
+            dt_build = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            lut_scores = model.predict(codes, backend="lut", dtype=dtype, deduplicate=False)
+            dt_lut = time.perf_counter() - t0
+            max_diff = float(np.max(np.abs(lut_scores - ref_scores))) if ref_scores is not None else 0.0
+            click.echo(
+                f"  lut     : {dt_lut * 1000:8.2f} ms  ({n_seqs / dt_lut:12,.0f} seqs/s)  "
+                f"[build={dt_build * 1000:.1f} ms, max_diff={max_diff:.2e}]"
+            )
+
+    n_attr = min(100, n_seqs)
+    attr_codes = codes[:n_attr]
+    if bench_explain:
+        click.echo(f"\nExplain benchmark (n_seqs={n_attr}, reference='uniform'):")
+        ref_exp = None
+        for b in backends:
+            _ = model.explain(attr_codes[: min(4, n_attr)], backend=b)  # type: ignore[arg-type]
+            t0 = time.perf_counter()
+            exp = model.explain(attr_codes, backend=b)  # type: ignore[arg-type]
+            dt = time.perf_counter() - t0
+            if ref_exp is None:
+                ref_exp = exp
+                diff_str = "ref"
+            else:
+                diff_str = f"max_diff={float(np.max(np.abs(exp - ref_exp))):.2e}"
+            click.echo(f"  {b:<8}: {dt * 1000:8.2f} ms  ({n_attr / dt:10,.1f} seqs/s)  [{diff_str}]")
+
+    if bench_ism:
+        click.echo(f"\nISM benchmark (n_seqs={n_attr}):")
+        ref_ism = None
+        for b in backends:
+            _ = model.ism(attr_codes[: min(4, n_attr)], backend=b)  # type: ignore[arg-type]
+            t0 = time.perf_counter()
+            deltas = model.ism(attr_codes, backend=b)  # type: ignore[arg-type]
+            dt = time.perf_counter() - t0
+            if ref_ism is None:
+                ref_ism = deltas
+                diff_str = "ref"
+            else:
+                diff_str = f"max_diff={float(np.max(np.abs(deltas - ref_ism))):.2e}"
+            click.echo(f"  {b:<8}: {dt * 1000:8.2f} ms  ({n_attr / dt:10,.1f} seqs/s)  [{diff_str}]")
+
 
 @main.command("explain")
 @click.option("-m", "--model", "model_ref", required=True, help="Official model name/alias or path.")
@@ -495,21 +1080,29 @@ def cmd_benchmark(model_ref: str, n_seqs: int, dtype: str, cache_dir: Path | Non
     "output_path",
     type=click.Path(path_type=Path),
     default=None,
-    help="Output path (.npz/.npy for [N, 4, L] array, or TSV; defaults to stdout TSV).",
+    help="Output path (.npz/.npy for [N, 4, L] array, or TSV/.tsv.gz; defaults to stdout TSV).",
 )
 @click.option("-s", "--seq-col", default="sequence", show_default=True)
 @click.option("--no-header", is_flag=True)
 @click.option(
     "--mode",
-    type=click.Choice(["importance", "hypothetical"]),
+    type=click.Choice(["importance", "hypothetical", "both"]),
     default="importance",
     show_default=True,
+    help="'importance', 'hypothetical', or 'both' (writes TF-MoDISco-ready .npz).",
 )
 @click.option(
     "--reference",
     default="uniform",
     show_default=True,
-    help="'uniform', 'dinuc_shuffle', or a fixed DNA reference sequence.",
+    help="'uniform', 'dinuc_shuffle', a DNA sequence, or a path to reference sequences (FASTA/TSV/plain).",
+)
+@click.option(
+    "--reference-mode",
+    type=click.Choice(["auto", "paired", "broadcast"]),
+    default="auto",
+    show_default=True,
+    help="How to align a reference file against query sequences.",
 )
 @click.option("--n-shuffles", type=int, default=10, show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
@@ -525,6 +1118,7 @@ def cmd_explain(
     no_header: bool,
     mode: str,
     reference: str,
+    reference_mode: str,
     n_shuffles: int,
     seed: int,
     space: str,
@@ -533,13 +1127,23 @@ def cmd_explain(
     cache_dir: Path | None,
 ) -> None:
     """Compute exact GkmExplain/DeepLIFT base-level attributions (TSV or FASTA; plain or .gz)."""
+    if mode == "both" and (output_path is None or output_path.suffix.lower() != ".npz"):
+        raise click.ClickException(
+            "--mode both requires an .npz output path (-o attr.npz) to store both "
+            "'importance' and 'hypothetical' arrays."
+        )
+
     model = load_model(model_ref, cache_dir=cache_dir)
-    _, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
+    header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
     seqs = [row[col_idx].strip().upper() for row in rows]
-    attr = model.explain(
+    seq_ids, has_ids = _extract_seq_ids(header, rows, col_idx)
+    resolved_ref = _resolve_cli_reference(reference, seq_col=seq_col, has_header=not no_header)
+
+    result = model.explain(
         seqs,
         mode=mode,  # type: ignore[arg-type]
-        reference=reference,
+        reference=resolved_ref,
+        reference_mode=reference_mode,  # type: ignore[arg-type]
         n_shuffles=n_shuffles,
         random_state=seed,
         backend=backend,  # type: ignore[arg-type]
@@ -547,33 +1151,59 @@ def cmd_explain(
         dtype=dtype,
     )
 
-    if output_path is not None and output_path.suffix == ".npz":
-        np.savez_compressed(output_path, attributions=attr, sequences=np.asarray(seqs))
+    if mode == "both":
+        assert output_path is not None and isinstance(result, tuple)
+        imp, hyp = result
+        codes, _ = encode_uint8(seqs, expected_length=model.seq_length, allow_ambiguous=False)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            output_path,
+            importance=imp,
+            hypothetical=hyp,
+            onehot=_onehot_3d(codes),
+            sequences=np.asarray(seqs),
+            seq_ids=np.asarray(seq_ids),
+        )
+        click.echo(f"Saved importance & hypothetical attributions {tuple(imp.shape)} -> {output_path}")
+        return
+
+    assert isinstance(result, np.ndarray)
+    attr = result
+    if output_path is not None and output_path.suffix.lower() == ".npz":
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            output_path,
+            attributions=attr,
+            sequences=np.asarray(seqs),
+            seq_ids=np.asarray(seq_ids),
+        )
         click.echo(f"Saved {mode} attributions {tuple(attr.shape)} -> {output_path}")
         return
-    if output_path is not None and output_path.suffix == ".npy":
+    if output_path is not None and output_path.suffix.lower() == ".npy":
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         np.save(output_path, attr)
         click.echo(f"Saved {mode} attributions {tuple(attr.shape)} -> {output_path}")
         return
 
-    out_fh = output_path.open("w", encoding="utf-8", newline="") if output_path else sys.stdout
+    id_col = "seq_id" if has_ids else "seq_idx"
+    out_fh, close_out = _open_output(output_path)
     try:
         writer = csv.writer(out_fh, delimiter="\t")
         if mode == "importance":
-            writer.writerow(["seq_idx", "sequence", "position", "base", "importance"])
+            writer.writerow([id_col, "sequence", "position", "base", "importance"])
             pos_imp = attr.sum(axis=1)
-            for i, seq in enumerate(seqs):
+            for i, (sid, seq) in enumerate(zip(seq_ids, seqs)):
                 for p, ch in enumerate(seq):
-                    writer.writerow([i, seq, p, ch, f"{pos_imp[i, p]:.6f}"])
+                    writer.writerow([sid, seq, p, ch, f"{pos_imp[i, p]:.6f}"])
         else:
-            writer.writerow(["seq_idx", "sequence", "position", "ref_base", "A", "C", "G", "T"])
-            for i, seq in enumerate(seqs):
+            writer.writerow([id_col, "sequence", "position", "ref_base", "A", "C", "G", "T"])
+            for i, (sid, seq) in enumerate(zip(seq_ids, seqs)):
                 for p, ch in enumerate(seq):
                     writer.writerow(
-                        [i, seq, p, ch] + [f"{attr[i, b, p]:.6f}" for b in range(4)]
+                        [sid, seq, p, ch] + [f"{attr[i, b, p]:.6f}" for b in range(4)]
                     )
     finally:
-        if output_path:
+        if close_out:
             out_fh.close()
 
 
@@ -586,7 +1216,7 @@ def cmd_explain(
     "output_path",
     type=click.Path(path_type=Path),
     default=None,
-    help="Output path (.npz/.npy for [N, 4, L] deltas, or TSV; defaults to stdout TSV).",
+    help="Output path (.npz/.npy for [N, 4, L] deltas, or TSV/.tsv.gz; defaults to stdout TSV).",
 )
 @click.option("-s", "--seq-col", default="sequence", show_default=True)
 @click.option("--no-header", is_flag=True)
@@ -607,8 +1237,9 @@ def cmd_ism(
 ) -> None:
     """Compute exact single-base in silico mutagenesis (ISM) score deltas (TSV or FASTA; plain or .gz)."""
     model = load_model(model_ref, cache_dir=cache_dir)
-    _, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
+    header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
     seqs = [row[col_idx].strip().upper() for row in rows]
+    seq_ids, has_ids = _extract_seq_ids(header, rows, col_idx)
     deltas = model.ism(
         seqs,
         backend=backend,  # type: ignore[arg-type]
@@ -616,24 +1247,32 @@ def cmd_ism(
         dtype=dtype,
     )
 
-    if output_path is not None and output_path.suffix == ".npz":
-        np.savez_compressed(output_path, deltas=deltas, sequences=np.asarray(seqs))
+    if output_path is not None and output_path.suffix.lower() == ".npz":
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            output_path,
+            deltas=deltas,
+            sequences=np.asarray(seqs),
+            seq_ids=np.asarray(seq_ids),
+        )
         click.echo(f"Saved ISM deltas {tuple(deltas.shape)} -> {output_path}")
         return
-    if output_path is not None and output_path.suffix == ".npy":
+    if output_path is not None and output_path.suffix.lower() == ".npy":
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         np.save(output_path, deltas)
         click.echo(f"Saved ISM deltas {tuple(deltas.shape)} -> {output_path}")
         return
 
-    out_fh = output_path.open("w", encoding="utf-8", newline="") if output_path else sys.stdout
+    id_col = "seq_id" if has_ids else "seq_idx"
+    out_fh, close_out = _open_output(output_path)
     try:
         writer = csv.writer(out_fh, delimiter="\t")
-        writer.writerow(["seq_idx", "sequence", "position", "ref_base", "A", "C", "G", "T"])
-        for i, seq in enumerate(seqs):
+        writer.writerow([id_col, "sequence", "position", "ref_base", "A", "C", "G", "T"])
+        for i, (sid, seq) in enumerate(zip(seq_ids, seqs)):
             for p, ch in enumerate(seq):
                 writer.writerow(
-                    [i, seq, p, ch] + [f"{deltas[i, b, p]:.6f}" for b in range(4)]
+                    [sid, seq, p, ch] + [f"{deltas[i, b, p]:.6f}" for b in range(4)]
                 )
     finally:
-        if output_path:
+        if close_out:
             out_fh.close()

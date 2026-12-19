@@ -81,12 +81,12 @@ inr10.build_lut()
 tata = harpe_svr.load_model("human_tata")
 
 # Exact GkmExplain/DeepLIFT scores (shape: [N, 4, L], A/C/G/T)
-imp = tata.explain(["TTATATAAGGGG"], mode="importance")
-hyp = tata.explain(["TTATATAAGGGG"], mode="hypothetical")  # TF-MoDISco compatible
+imp, hyp = tata.explain(["TTATATAAGGGG"], mode="both")  # single pass, TF-MoDISco ready
 
-# Dinucleotide-shuffle or WT-vs-mutant references
+# Dinucleotide-shuffle, shared background panel, or WT-vs-mutant variant decomposition
 imp_shuf = tata.explain(["TTATATAAGGGG"], reference="dinuc_shuffle", n_shuffles=10)
-imp_mut = tata.explain(["TTCACTAAGAGG"], reference="TTATATAAGGGG")
+var_scores = tata.score_variants("TTATATAAGGGG", ["TTCACTAAGAGG"])
+var_attr = tata.explain_variants("TTATATAAGGGG", ["TTCACTAAGAGG"])
 
 # Single-pass exact in silico mutagenesis (shape: [N, 4, L])
 delta = tata.ism(["TTATATAAGGGG"])
@@ -115,19 +115,21 @@ res.model.save("my_promoter_svr.npz")
 
 ## Quickstart (CLI)
 
-All sequence commands accept TSV, headerless text, or FASTA files (plain or `.gz`).
+All sequence commands accept TSV, headerless text, or FASTA files (plain or `.gz`), and support `.gz` TSV outputs (`score` also streams from stdin `-`).
 
 ```bash
 harpe-svr list
+harpe-svr info human_dpr_svrb
 harpe-svr download --all
 
-harpe-svr score -m human_dpr_svrb -i sequences.fa.gz -o scored.tsv
+harpe-svr score -m human_dpr_svrb -i sequences.fa.gz -o scored.tsv.gz
 harpe-svr promoters -i promoters.tsv --tss-offset 50 -m human_tata -m human_inr10_dpr_svrb -m human_dpr_svrb -o out.tsv
-harpe-svr scan -m human_dpr_svrb -i regions.fa.gz --strand both --min-score 0.5 -o hits.tsv
-harpe-svr explain -m human_tata -i sequences.fa --reference uniform -o attr.npz
+harpe-svr scan -m human_dpr_svrb -i regions.fa.gz --strand both --min-score 0.5 --format bed -o hits.bed
+harpe-svr variants -m human_tata -i variants.tsv --explain-out var_attr.npz -o var_scores.tsv
+harpe-svr explain -m human_tata -i sequences.fa --mode both --reference uniform -o modisco.npz
 harpe-svr ism -m human_tata -i sequences.fa -o ism_deltas.tsv
 harpe-svr train -i harpe_data.tsv.gz -o custom.npz --backend nystrom --target-transform log1p
-harpe-svr benchmark -m human_dpr_svrb -n 10000
+harpe-svr benchmark -m human_dpr_svrb -n 10000 --explain --ism
 ```
 
 ---

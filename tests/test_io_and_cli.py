@@ -275,3 +275,202 @@ def test_registry_models_have_valid_sha256_hashes() -> None:
         assert spec.sha256 is not None
         assert len(spec.sha256) == 64
         int(spec.sha256, 16)
+
+
+def test_cli_info_streaming_formats_variants_and_grid_search(tmp_path: Path) -> None:
+    import json
+
+    rng = np.random.default_rng(19)
+    codes = rng.integers(0, 4, size=(120, 6), dtype=np.uint8)
+    seqs = decode_uint8(codes)
+    scores = 1.5 * (codes[:, 2] == 0) - 0.8 * (codes[:, 4] == 3) + rng.normal(0, 0.1, size=120)
+
+    train_tsv = tmp_path / "train_blanks.tsv"
+    with train_tsv.open("w", encoding="utf-8") as fh:
+        fh.write("sequence\tscore\n")
+        for s, y in zip(seqs, scores):
+            fh.write(f"{s}\t{y:.6f}\n")
+        fh.write("\n\t\n")  # trailing blank lines must be skipped safely
+
+    model_path = tmp_path / "tuned.npz"
+    runner = CliRunner()
+
+    # 1. train with --grid-search and blank lines
+    r_gs = runner.invoke(
+        main,
+        [
+            "train",
+            "-i",
+            str(train_tsv),
+            "-o",
+            str(model_path),
+            "--backend",
+            "nystrom",
+            "--n-landmarks",
+            "40",
+            "--grid-search",
+            "--gammas",
+            "0.1,0.2",
+            "--alphas",
+            "0.5,1.0",
+            "--val-fraction",
+            "0.2",
+            "--tss-start",
+            "-2",
+            "--tss-end",
+            "4",
+        ],
+    )
+    assert r_gs.exit_code == 0, r_gs.output
+    assert "Grid search evaluated 4 configurations" in r_gs.output
+
+    # 2. info (text & --json)
+    r_info = runner.invoke(main, ["info", str(model_path)])
+    assert r_info.exit_code == 0, r_info.output
+    assert "Sequence length:  6 nt" in r_info.output
+    r_info_json = runner.invoke(main, ["info", str(model_path), "--json"])
+    assert r_info_json.exit_code == 0, r_info_json.output
+    parsed = json.loads(r_info_json.output)
+    assert parsed["seq_length"] == 6 and parsed["encoding"] == "onehot"
+
+    # 3. score streaming from stdin (-i -) to .gz output with --lut and --chunk-size
+    stdin_fa = "".join(f">s{i}\n{s}\n" for i, s in enumerate(seqs[:25]))
+    scored_gz = tmp_path / "scored.tsv.gz"
+    r_stdin = runner.invoke(
+        main,
+        ["score", "-m", str(model_path), "-i", "-", "-o", str(scored_gz), "--chunk-size", "7", "--lut"],
+        input=stdin_fa,
+    )
+    assert r_stdin.exit_code == 0, r_stdin.output
+    with gzip.open(scored_gz, "rt", encoding="utf-8") as fh:
+        gz_lines = fh.read().strip().splitlines()
+    assert gz_lines[0] == "seq_id\tsequence\tSVR_score"
+    assert len(gz_lines) == 26
+    assert gz_lines[1].startswith(f"s0\t{seqs[0]}\t")
+
+    # 4. promoters with --round and --lut
+    prom_tsv = tmp_path / "prom6.tsv"
+    proms = decode_uint8(rng.integers(0, 4, size=(4, 20), dtype=np.uint8))
+    prom_tsv.write_text("sequence\n" + "\n".join(proms) + "\n", encoding="utf-8")
+    r_prom = runner.invoke(
+        main,
+        [
+            "promoters",
+            "-i",
+            str(prom_tsv),
+            "--tss-offset",
+            "10",
+            "-m",
+            str(model_path),
+            "--round",
+            "2",
+            "--lut",
+        ],
+    )
+    assert r_prom.exit_code == 0, r_prom.output
+    assert len(r_prom.output.strip().splitlines()) == 5
+
+    # 5. scan BED6, bedGraph, --top-k, --lut, and input validation
+    fa = tmp_path / "chr.fa"
+    fa.write_text(">chr1\nACGTACGTACGTACGTACGT\n", encoding="utf-8")
+    r_bed = runner.invoke(
+        main,
+        ["scan", "-m", str(model_path), "-i", str(fa), "--strand", "both", "--format", "bed", "--top-k", "3", "--lut"],
+    )
+    assert r_bed.exit_code == 0, r_bed.output
+    bed_rows = [line.split("\t") for line in r_bed.output.strip().splitlines()]
+    assert len(bed_rows) == 3
+    assert all(len(r) == 6 and r[0] == "chr1" and r[5] in ("+", "-") for r in bed_rows)
+
+    r_bg = runner.invoke(
+        main, ["scan", "-m", str(model_path), "-i", str(fa), "--strand", "+", "--format", "bedgraph"]
+    )
+    assert r_bg.exit_code == 0, r_bg.output
+    assert all(len(line.split("\t")) == 4 for line in r_bg.output.strip().splitlines())
+
+    r_bg_err = runner.invoke(
+        main, ["scan", "-m", str(model_path), "-i", str(fa), "--strand", "both", "--format", "bedgraph"]
+    )
+    assert r_bg_err.exit_code != 0
+
+    non_fa = tmp_path / "not_fasta.txt"
+    non_fa.write_text("ACGTACGTACGT\n", encoding="utf-8")
+    r_non_fa = runner.invoke(main, ["scan", "-m", str(model_path), "-i", str(non_fa)])
+    assert r_non_fa.exit_code != 0
+
+    # 6. variants (paired TSV + --explain-out, and broadcast --wt with FASTA)
+    var_tsv = tmp_path / "vars.tsv"
+    var_tsv.write_text(
+        "seq_id\twt\talt\n"
+        f"v1\t{seqs[0]}\t{seqs[1]}\n"
+        f"v2\t{seqs[2]}\t{seqs[2]}\n",
+        encoding="utf-8",
+    )
+    var_attr = tmp_path / "var_attr.npz"
+    var_out = tmp_path / "var_scores.tsv"
+    r_var = runner.invoke(
+        main,
+        ["variants", "-m", str(model_path), "-i", str(var_tsv), "-o", str(var_out), "--explain-out", str(var_attr)],
+    )
+    assert r_var.exit_code == 0, r_var.output
+    v_lines = var_out.read_text(encoding="utf-8").strip().splitlines()
+    assert v_lines[0] == "seq_id\twt\talt\twt_score\talt_score\tdelta_score"
+    assert len(v_lines) == 3
+    loaded_v = np.load(var_attr)
+    assert loaded_v["attributions"].shape == (2, 4, 6)
+    assert list(loaded_v["seq_ids"]) == ["v1", "v2"]
+
+    alt_fa = tmp_path / "alts.fa"
+    alt_fa.write_text(f">m1\n{seqs[1]}\n>m2\n{seqs[2]}\n", encoding="utf-8")
+    r_var_wt = runner.invoke(
+        main, ["variants", "-m", str(model_path), "-i", str(alt_fa), "--wt", seqs[0]]
+    )
+    assert r_var_wt.exit_code == 0, r_var_wt.output
+    assert len(r_var_wt.output.strip().splitlines()) == 3
+
+    # 7. explain --mode both, --reference <file> --reference-mode broadcast, and FASTA seq_id preservation
+    ref_fa = tmp_path / "refs.fa"
+    ref_fa.write_text(f">r1\n{seqs[3]}\n>r2\n{seqs[4]}\n", encoding="utf-8")
+    modisco_npz = tmp_path / "modisco.npz"
+    r_both = runner.invoke(
+        main,
+        [
+            "explain",
+            "-m",
+            str(model_path),
+            "-i",
+            str(alt_fa),
+            "--mode",
+            "both",
+            "--reference",
+            str(ref_fa),
+            "--reference-mode",
+            "broadcast",
+            "-o",
+            str(modisco_npz),
+        ],
+    )
+    assert r_both.exit_code == 0, r_both.output
+    m_npz = np.load(modisco_npz)
+    assert m_npz["importance"].shape == (2, 4, 6)
+    assert m_npz["hypothetical"].shape == (2, 4, 6)
+    assert m_npz["onehot"].shape == (2, 4, 6)
+    assert list(m_npz["seq_ids"]) == ["m1", "m2"]
+
+    # FASTA seq_id preserved in explain & ism TSV output
+    r_exp_fa = runner.invoke(main, ["explain", "-m", str(model_path), "-i", str(alt_fa)])
+    assert r_exp_fa.exit_code == 0, r_exp_fa.output
+    assert r_exp_fa.output.splitlines()[0].startswith("seq_id\t")
+    assert r_exp_fa.output.splitlines()[1].startswith("m1\t")
+
+    r_ism_fa = runner.invoke(main, ["ism", "-m", str(model_path), "-i", str(alt_fa)])
+    assert r_ism_fa.exit_code == 0, r_ism_fa.output
+    assert r_ism_fa.output.splitlines()[0].startswith("seq_id\t")
+    assert r_ism_fa.output.splitlines()[1].startswith("m1\t")
+
+    # 8. benchmark --lut --explain --ism
+    r_bench = runner.invoke(
+        main, ["benchmark", "-m", str(model_path), "-n", "100", "--lut", "--explain", "--ism"]
+    )
+    assert r_bench.exit_code == 0, r_bench.output
+    assert "lut" in r_bench.output and "Explain benchmark" in r_bench.output and "ISM benchmark" in r_bench.output

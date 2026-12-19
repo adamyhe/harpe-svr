@@ -208,3 +208,67 @@ def test_score_promoters_multi_model() -> None:
     # Duplicate names in a sequence of models must raise ValueError
     with pytest.raises(ValueError, match="Duplicate model name"):
         score_promoters(promoters, tss_offset=50, models=[tata, tata])
+
+
+def test_model_validation_auto_backend_and_gpu_cache() -> None:
+    from harpe_svr.model import _AUTO_CUPY_WORK_THRESHOLD, HarpeSVR
+
+    valid_sv = np.zeros((4, 6), dtype=np.uint8)
+    valid_coef = np.ones(4, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="seq_length"):
+        HarpeSVR(np.empty((4, 0), dtype=np.uint8), valid_coef, 0.0, 0.1, "onehot", 0)
+    with pytest.raises(ValueError, match="valid nucleotide codes"):
+        HarpeSVR(np.full((4, 6), 4, dtype=np.uint8), valid_coef, 0.0, 0.1, "onehot", 6)
+    with pytest.raises(ValueError, match="gamma"):
+        HarpeSVR(valid_sv, valid_coef, 0.0, -0.1, "onehot", 6)
+    with pytest.raises(ValueError, match="gamma"):
+        HarpeSVR(valid_sv, valid_coef, 0.0, float("nan"), "onehot", 6)
+    with pytest.raises(ValueError, match="intercept"):
+        HarpeSVR(valid_sv, valid_coef, float("inf"), 0.1, "onehot", 6)
+
+    m = HarpeSVR(valid_sv, valid_coef, 0.0, 0.1, "onehot", 6)
+    # Small work stays on numba; large work auto-selects cupy when available
+    assert m._resolve_backend("auto", n_queries=10) == "numba"
+    big_n = _AUTO_CUPY_WORK_THRESHOLD // m.n_support + 1
+    assert m._resolve_backend("auto", n_queries=big_n) == ("cupy" if cupy_available() else "numba")
+
+    if cupy_available():
+        _ = m.predict(["ACGTAC"], backend="cupy")
+        assert len(m._gpu_cache) > 0
+        m.clear_gpu_cache()
+        assert len(m._gpu_cache) == 0
+
+    m.build_lut()
+    assert m._resolve_backend("auto", n_queries=big_n) == "lut"
+
+
+def test_score_variants_broadcast_and_paired() -> None:
+    from harpe_svr import score_variants
+
+    _, model = _fit_reference_svr(seq_len=10, encoding="onehot", n_train=80, seed=17)
+    wt = "ACGTACGTAC"
+    alts = ["ACGTACGTAC", "TCGTACGTAC", "ACGTACGTAT"]
+
+    res = model.score_variants(wt, alts, dtype="float64")
+    expected_wt = model.predict([wt], dtype="float64")[0]
+    expected_alt = model.predict(alts, dtype="float64")
+    np.testing.assert_allclose(res["wt"], np.full(3, expected_wt), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res["alt"], expected_alt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res["delta"], expected_alt - expected_wt, rtol=1e-12, atol=1e-12)
+    assert res["delta"][0] == pytest.approx(0.0, abs=1e-13)
+
+    # Paired WT list + top-level helper + rounding
+    wt_list = [wt, "TCGTACGTAC", wt]
+    res_paired = score_variants(model, wt_list, alts, round_digits=3)
+    assert res_paired["delta"][0] == 0.0
+    assert res_paired["delta"][1] == 0.0
+    assert res_paired["delta"][2] == pytest.approx(round(float(res["delta"][2]), 3))
+
+    # Empty alt list with broadcast WT
+    empty = model.score_variants(wt, [])
+    assert empty["wt"].shape == (0,) and empty["delta"].shape == (0,)
+
+    # Length mismatch must raise ValueError
+    with pytest.raises(ValueError, match="wt_sequences length"):
+        model.score_variants([wt, wt], alts)
