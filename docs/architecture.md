@@ -42,7 +42,7 @@ Because squared Euclidean distances between encoded DNA sequences are small inte
 - On high-$C$ HARPE models (`human_tata`, `human_dpr_svrb`), $\sum_i |\alpha_i|$ exceeds $10^7$ while outputs are $O(1)$–$O(20)$, causing standard FP32 accumulation to suffer catastrophic cancellation (`~0.1–1.0` error).
 - `dtype="float64"` accumulates in native IEEE `double` (exact to `< 1e-10`).
 - `dtype="float32"` uses **double-float `(hi, lo)` FP32 error-free transformations** (`df_fma_acc`, ~48-bit mantissa precision), running at consumer GeForce FP32 throughput while preserving `5.7e-8`–`6.1e-7` accuracy across all 11 official models.
-- Device-resident support vectors and compiled `RawKernel` instances are cached per CUDA device ID (`model._gpu_cache`).
+- Device-resident support vectors and dual coefficients are shared across `predict(..., dtype="float64")`, `explain()`, and `ism()` per CUDA device ID (`model._gpu_cache`, releasable via `model.clear_gpu_cache()`), and GPU attribution automatically batches intermediate buffers to a 128 MB VRAM budget (overridable via `batch_size`).
 
 ---
 
@@ -70,5 +70,6 @@ Because squared Euclidean distances between encoded DNA sequences are small inte
 - **Nyström RBF Kernel Ridge (`backend="nystrom"`):** Minimizes $\|K_{Nm} w + b\mathbf{1} - y\|_2^2 + \alpha w^\top K_{mm} w$ jointly with an exact unpenalized centered intercept via adaptive-jitter Cholesky (`_solve_spd`).
   - Deduplicated stratified or random landmark selection (`_select_landmarks`).
   - CPU path uses bit-packed `rbf_gram_numba` + in-place Fortran-ordered BLAS `dsyrk` (computing only the lower triangle of $K_{Nm}^\top K_{Nm}$).
-  - GPU path uses exact `float64` bit-packed `rbf_gram_cupy` accumulation to preserve positive-definiteness on ill-conditioned short-motif Gram matrices.
+  - GPU path uses exact `float64` bit-packed `rbf_gram_cupy` + in-place cuBLAS `dsyrk` lower-triangle accumulation to halve GPU normal-equation flops while preserving positive-definiteness on ill-conditioned short-motif Gram matrices.
+  - `grid_search_svr(backend="nystrom")` builds the centered Gram normal equations once per `gamma` and reuses them across all `alpha` values.
 - **`target_transform="log1p"`:** Fits in $\log(1 + \max(y, 0))$ space and applies $\operatorname{expm1}$ at inference (`predict`, `build_lut`, `scan`, `explain`, `ism`), substantially improving rank correlation and tail accuracy on heavy-tailed HARPE activity distributions.

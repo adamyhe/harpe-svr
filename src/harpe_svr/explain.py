@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from numba import njit, prange
 
-from harpe_svr.backends.cupy_backend import cupy_available
+from harpe_svr.backends.cupy_backend import cupy_available, get_gpu_sv_coef_f64
 from harpe_svr.backends.numba_backend import _ctpop_u64
 from harpe_svr.encoding import (
     build_exp_lut,
@@ -34,6 +34,49 @@ if TYPE_CHECKING:
 ExplainMode = Literal["importance", "hypothetical", "both"]
 ReferenceMode = Literal["auto", "paired", "broadcast"]
 AttrSpace = Literal["output", "linear"]
+
+# Target VRAM budget for intermediate [n_splits, batch, 4, seq_len] float64 GPU buffer.
+_GPU_ATTR_BUDGET_BYTES = 128 * 1024 * 1024
+
+
+def _use_cpu_sv_parallel(n_items: int, n_sv: int, seq_len: int) -> bool:
+    return n_items <= 16 and n_sv >= 4096 and n_items * seq_len <= 16384
+
+
+def _resolve_attr_batch_size(batch_size: int | None, seq_len: int) -> int:
+    if batch_size is not None:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be a positive integer, got {batch_size}.")
+        return int(batch_size)
+    return max(256, _GPU_ATTR_BUDGET_BYTES // max(1, 4 * seq_len * 8))
+
+
+def _gpu_attr_launch(
+    n_items: int, n_sv: int, seq_len: int, n_words: int, is_multi: bool
+) -> tuple[tuple[int, ...], tuple[int], int, int]:
+    max_splits_mem = max(1, _GPU_ATTR_BUDGET_BYTES // max(1, n_items * 4 * seq_len * 8))
+    if is_multi:
+        grid_x = (n_items + 127) // 128
+        n_splits = min(
+            64,
+            max_splits_mem,
+            max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
+            max(1, n_sv // 1024),
+        )
+        grid: tuple[int, ...] = (grid_x, n_splits, n_words)
+        block = (128,)
+    else:
+        grid_x = (n_items + 255) // 256
+        n_splits = min(
+            64,
+            max_splits_mem,
+            max(1, (256 + grid_x - 1) // grid_x),
+            max(1, n_sv // 1024),
+        )
+        grid = (grid_x, n_splits)
+        block = (256,)
+    sv_per_split = (n_sv + n_splits - 1) // n_splits
+    return grid, block, n_splits, sv_per_split
 
 
 @njit(parallel=True, cache=True)
@@ -396,6 +439,496 @@ def _accum_rtreatment_ref_multi_f64(
                 for k in range(n_p_w):
                     out[j, int(tmp & three), p0 + k] += w
                     tmp >>= np.uint64(2)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_onehot_packed_small_q_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    weight_lut_h: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch accumulator for onehot ISM / uniform explain (L <= 32)."""
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            q = q_packed[j]
+            for i in range(s0, s1):
+                sv = sv_packed[i]
+                d = q ^ sv
+                h = _ctpop_u64((d | (d >> one)) & mask_even)
+                w = dual_coef[i] * weight_lut_h[h]
+                tmp = sv
+                for p in range(seq_len):
+                    partials[t, j, int(tmp & three), p] += w
+                    tmp >>= np.uint64(2)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_q):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_ism_packed_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch accumulator for r_treatment ISM (L <= 32)."""
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            q = q_packed[j]
+            qn = q_nz[j]
+            for i in range(s0, s1):
+                sv = sv_packed[i]
+                sn = ((sv | (sv >> one)) & mask_even) | one
+                d = q ^ sv
+                m = (d | (d >> one)) & mask_even
+                d2 = _ctpop_u64(m | ((m & qn & sn) << one))
+                w = dual_coef[i] * exp_lut[d2]
+                tmp = sv
+                for p in range(seq_len):
+                    partials[t, j, int(tmp & three), p] += w
+                    tmp >>= np.uint64(2)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_q):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_explain_packed_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch accumulator for r_treatment uniform explain (L <= 32)."""
+    n_q = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            q = q_packed[j]
+            qn = q_nz[j]
+            for i in range(s0, s1):
+                sv = sv_packed[i]
+                sn = ((sv | (sv >> one)) & mask_even) | one
+                n_nz = _ctpop_u64(sn) - 1
+                d = q ^ sv
+                m = (d | (d >> one)) & mask_even
+                d2 = _ctpop_u64(m | ((m & qn & sn) << one))
+                w = dual_coef[i] * mult_lut_2d[d2, n_nz]
+                tmp = sv
+                for p in range(seq_len):
+                    partials[t, j, int(tmp & three), p] += w
+                    tmp >>= np.uint64(2)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_q):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_onehot_ref_packed_small_q_f64(
+    q_packed: np.ndarray,
+    r_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch accumulator for onehot concrete-reference explain (L <= 32)."""
+    n_p = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_p, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_p):
+            q = q_packed[j]
+            r = r_packed[j]
+            for i in range(s0, s1):
+                sv = sv_packed[i]
+                dq = q ^ sv
+                hq = _ctpop_u64((dq | (dq >> one)) & mask_even)
+                dr = r ^ sv
+                hr = _ctpop_u64((dr | (dr >> one)) & mask_even)
+                w = dual_coef[i] * mult_lut_2d[hq, hr]
+                tmp = sv
+                for p in range(seq_len):
+                    partials[t, j, int(tmp & three), p] += w
+                    tmp >>= np.uint64(2)
+    out = np.zeros((n_p, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_p):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_ref_packed_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    r_packed: np.ndarray,
+    r_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch accumulator for r_treatment concrete-reference explain (L <= 32)."""
+    n_p = q_packed.shape[0]
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_p, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_p):
+            q = q_packed[j]
+            qn = q_nz[j]
+            r = r_packed[j]
+            rn = r_nz[j]
+            for i in range(s0, s1):
+                sv = sv_packed[i]
+                sn = ((sv | (sv >> one)) & mask_even) | one
+                dq = q ^ sv
+                mq = (dq | (dq >> one)) & mask_even
+                d2q = _ctpop_u64(mq | ((mq & qn & sn) << one))
+                dr = r ^ sv
+                mr = (dr | (dr >> one)) & mask_even
+                d2r = _ctpop_u64(mr | ((mr & rn & sn) << one))
+                w = dual_coef[i] * mult_lut_2d[d2q, d2r]
+                tmp = sv
+                for p in range(seq_len):
+                    partials[t, j, int(tmp & three), p] += w
+                    tmp >>= np.uint64(2)
+    out = np.zeros((n_p, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_p):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_onehot_multi_small_q_f64(
+    q_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    weight_lut_h: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch multi-word accumulator for onehot ISM / uniform explain (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            for i in range(s0, s1):
+                h = 0
+                for w_idx in range(n_words):
+                    d = q_packed[j, w_idx] ^ sv_packed[i, w_idx]
+                    h += _ctpop_u64((d | (d >> one)) & mask_even)
+                w = dual_coef[i] * weight_lut_h[h]
+                for w_idx in range(n_words):
+                    tmp = sv_packed[i, w_idx]
+                    p0 = w_idx * 32
+                    n_p = min(32, seq_len - p0)
+                    for k in range(n_p):
+                        partials[t, j, int(tmp & three), p0 + k] += w
+                        tmp >>= np.uint64(2)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_q):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_ism_multi_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    exp_lut: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch multi-word accumulator for r_treatment ISM (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            for i in range(s0, s1):
+                d2 = 0
+                for w_idx in range(n_words):
+                    sv = sv_packed[i, w_idx]
+                    sn = (sv | (sv >> one)) & mask_even
+                    if w_idx == 0:
+                        sn |= one
+                    d = q_packed[j, w_idx] ^ sv
+                    m = (d | (d >> one)) & mask_even
+                    d2 += _ctpop_u64(m | ((m & q_nz[j, w_idx] & sn) << one))
+                w = dual_coef[i] * exp_lut[d2]
+                for w_idx in range(n_words):
+                    tmp = sv_packed[i, w_idx]
+                    p0 = w_idx * 32
+                    n_p = min(32, seq_len - p0)
+                    for k in range(n_p):
+                        partials[t, j, int(tmp & three), p0 + k] += w
+                        tmp >>= np.uint64(2)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_q):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_explain_multi_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch multi-word accumulator for r_treatment uniform explain (L > 32)."""
+    n_q, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_q, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_q):
+            for i in range(s0, s1):
+                d2 = 0
+                n_nz = -1
+                for w_idx in range(n_words):
+                    sv = sv_packed[i, w_idx]
+                    sn = (sv | (sv >> one)) & mask_even
+                    if w_idx == 0:
+                        sn |= one
+                    n_nz += _ctpop_u64(sn)
+                    d = q_packed[j, w_idx] ^ sv
+                    m = (d | (d >> one)) & mask_even
+                    d2 += _ctpop_u64(m | ((m & q_nz[j, w_idx] & sn) << one))
+                w = dual_coef[i] * mult_lut_2d[d2, n_nz]
+                for w_idx in range(n_words):
+                    tmp = sv_packed[i, w_idx]
+                    p0 = w_idx * 32
+                    n_p = min(32, seq_len - p0)
+                    for k in range(n_p):
+                        partials[t, j, int(tmp & three), p0 + k] += w
+                        tmp >>= np.uint64(2)
+    out = np.zeros((n_q, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_q):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_onehot_ref_multi_small_q_f64(
+    q_packed: np.ndarray,
+    r_packed: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch multi-word accumulator for onehot concrete-ref explain (L > 32)."""
+    n_p, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_p, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_p):
+            for i in range(s0, s1):
+                hq = 0
+                hr = 0
+                for w_idx in range(n_words):
+                    sv = sv_packed[i, w_idx]
+                    dq = q_packed[j, w_idx] ^ sv
+                    hq += _ctpop_u64((dq | (dq >> one)) & mask_even)
+                    dr = r_packed[j, w_idx] ^ sv
+                    hr += _ctpop_u64((dr | (dr >> one)) & mask_even)
+                w = dual_coef[i] * mult_lut_2d[hq, hr]
+                for w_idx in range(n_words):
+                    tmp = sv_packed[i, w_idx]
+                    p0 = w_idx * 32
+                    n_p_w = min(32, seq_len - p0)
+                    for k in range(n_p_w):
+                        partials[t, j, int(tmp & three), p0 + k] += w
+                        tmp >>= np.uint64(2)
+    out = np.zeros((n_p, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_p):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _accum_rtreatment_ref_multi_small_q_f64(
+    q_packed: np.ndarray,
+    q_nz: np.ndarray,
+    r_packed: np.ndarray,
+    r_nz: np.ndarray,
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    mult_lut_2d: np.ndarray,
+    seq_len: int,
+) -> np.ndarray:
+    """SV-parallel small-batch multi-word accumulator for r_treatment concrete-ref explain (L > 32)."""
+    n_p, n_words = q_packed.shape
+    n_sv = sv_packed.shape[0]
+    mask_even = np.uint64(0x5555555555555555)
+    one = np.uint64(1)
+    three = np.uint64(3)
+    n_chunks = 64
+    chunk = (n_sv + n_chunks - 1) // n_chunks
+    partials = np.zeros((n_chunks, n_p, 4, seq_len), dtype=np.float64)
+    for t in prange(n_chunks):
+        s0 = t * chunk
+        s1 = min(s0 + chunk, n_sv)
+        if s0 >= s1:
+            continue
+        for j in range(n_p):
+            for i in range(s0, s1):
+                d2q = 0
+                d2r = 0
+                for w_idx in range(n_words):
+                    sv = sv_packed[i, w_idx]
+                    sn = (sv | (sv >> one)) & mask_even
+                    if w_idx == 0:
+                        sn |= one
+                    dq = q_packed[j, w_idx] ^ sv
+                    mq = (dq | (dq >> one)) & mask_even
+                    d2q += _ctpop_u64(mq | ((mq & q_nz[j, w_idx] & sn) << one))
+                    dr = r_packed[j, w_idx] ^ sv
+                    mr = (dr | (dr >> one)) & mask_even
+                    d2r += _ctpop_u64(mr | ((mr & r_nz[j, w_idx] & sn) << one))
+                w = dual_coef[i] * mult_lut_2d[d2q, d2r]
+                for w_idx in range(n_words):
+                    tmp = sv_packed[i, w_idx]
+                    p0 = w_idx * 32
+                    n_p_w = min(32, seq_len - p0)
+                    for k in range(n_p_w):
+                        partials[t, j, int(tmp & three), p0 + k] += w
+                        tmp >>= np.uint64(2)
+    out = np.zeros((n_p, 4, seq_len), dtype=np.float64)
+    for t in range(n_chunks):
+        for j in range(n_p):
+            for a in range(4):
+                for p in range(seq_len):
+                    out[j, a, p] += partials[t, j, a, p]
     return out
 
 
@@ -1397,22 +1930,10 @@ def _get_attr_kernel(name: str):
 
 
 def _get_gpu_sv_coef(model: HarpeSVR):
-    """Fetch or cache device-resident ``(sv_packed_u64, dual_coef_f64)`` on the active GPU."""
-    import cupy as cp
-
-    dev_id = int(cp.cuda.Device().id)
-    key = (dev_id, "attr_sv_coef_f64")
-    cached = model._gpu_cache.get(key)
-    if cached is None:
-        sv_p = model._ensure_packed()
-        if model.seq_length > 32:
-            sv_p = np.ascontiguousarray(sv_p.T)
-        cached = (
-            cp.asarray(sv_p, dtype=cp.uint64),
-            cp.asarray(model.dual_coef, dtype=cp.float64),
-        )
-        model._gpu_cache[key] = cached
-    return cached
+    """Fetch or cache device-resident ``(sv_packed_u64, dual_coef_f64)`` shared with predict_cupy."""
+    return get_gpu_sv_coef_f64(
+        model._ensure_packed(), model.dual_coef, model.seq_length, model._gpu_cache
+    )
 
 
 def _build_explain_luts(
@@ -1684,57 +2205,28 @@ def _resolve_attr_backend(model: HarpeSVR, backend: BackendName, n_work: int) ->
     raise ValueError(f"Unknown backend: {backend!r}")
 
 
-def ism(
+def _accum_ism_batch(
     model: HarpeSVR,
-    sequences: Sequence[str] | np.ndarray,
-    *,
-    backend: BackendName = "auto",
-    space: AttrSpace = "output",
-    dtype: str | np.dtype | type = np.float64,
+    codes_b: np.ndarray,
+    resolved: str,
+    lut_host: np.ndarray,
+    d_lut=None,
 ) -> np.ndarray:
-    """Compute exact single-base In-Silico Mutagenesis (ISM) deltas in a single pass.
-
-    Returns an array of shape ``(N, 4, L)`` where entry ``[i, b, p]`` is
-    ``score(seq_i with pos p mutated to base b) - score(seq_i)`` for
-    ``b in {0: A, 1: C, 2: G, 3: T}`` (always ``0.0`` at the reference base).
-    """
-    codes, _ = encode_uint8(sequences, expected_length=model.seq_length, allow_ambiguous=False)
-    out_dtype = np.dtype(dtype)
-    n_q, seq_len = codes.shape
-    if n_q == 0:
-        return np.empty((0, 4, seq_len), dtype=out_dtype)
-
-    resolved = _resolve_attr_backend(model, backend, n_q)
-    pos_dist_i8 = build_pos_dist_table(seq_len, model.encoding)
+    """Accumulate M[j, a, p] for a single batch of ISM queries."""
+    n_b, seq_len = codes_b.shape
     is_multi = seq_len > 32
     if resolved == "cupy":
         import cupy as cp
 
-        q_p = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
+        q_p = pack_2bit_multi(codes_b) if is_multi else pack_2bit(codes_b)
+        n_words = int(q_p.shape[1]) if is_multi else 1
         d_sv, d_coef = _get_gpu_sv_coef(model)
         d_q = cp.asarray(q_p, dtype=cp.uint64)
-        if is_multi:
-            n_words = int(q_p.shape[1])
-            grid_x = (n_q + 127) // 128
-            n_splits = min(
-                64,
-                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
-                max(1, model.n_support // 1024),
-            )
-            grid = (grid_x, n_splits, n_words)
-            block = (128,)
-        else:
-            grid_x = (n_q + 255) // 256
-            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
-            grid = (grid_x, n_splits)
-            block = (256,)
-        sv_per_split = (model.n_support + n_splits - 1) // n_splits
-        d_out = cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
+        grid, block, n_splits, sv_per_split = _gpu_attr_launch(
+            n_b, model.n_support, seq_len, n_words, is_multi
+        )
+        d_out = cp.empty((n_splits, n_b, 4, seq_len), dtype=cp.float64)
         if model.encoding == "onehot":
-            d_lut = cp.asarray(
-                np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64)),
-                dtype=cp.float64,
-            )
             if is_multi:
                 _get_attr_kernel("harpe_accum_onehot_multi_f64")(
                     grid,
@@ -1744,10 +2236,10 @@ def ism(
                         d_sv,
                         d_coef,
                         d_lut,
-                        np.int32(n_q),
+                        np.int32(n_b),
                         np.int32(model.n_support),
                         np.int32(seq_len),
-                        np.int32(q_p.shape[1]),
+                        np.int32(n_words),
                         np.int32(sv_per_split),
                         d_out,
                     ),
@@ -1761,7 +2253,7 @@ def ism(
                         d_sv,
                         d_coef,
                         d_lut,
-                        np.int32(n_q),
+                        np.int32(n_b),
                         np.int32(model.n_support),
                         np.int32(seq_len),
                         np.int32(d_lut.shape[0]),
@@ -1770,7 +2262,6 @@ def ism(
                     ),
                 )
         else:
-            d_lut = cp.asarray(build_exp_lut(model.gamma, seq_len, dtype=np.float64), dtype=cp.float64)
             if is_multi:
                 d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
                 _get_attr_kernel("harpe_accum_rtreatment_ism_multi_f64")(
@@ -1782,10 +2273,10 @@ def ism(
                         d_sv,
                         d_coef,
                         d_lut,
-                        np.int32(n_q),
+                        np.int32(n_b),
                         np.int32(model.n_support),
                         np.int32(seq_len),
-                        np.int32(q_p.shape[1]),
+                        np.int32(n_words),
                         np.int32(sv_per_split),
                         d_out,
                     ),
@@ -1801,7 +2292,7 @@ def ism(
                         d_sv,
                         d_coef,
                         d_lut,
-                        np.int32(n_q),
+                        np.int32(n_b),
                         np.int32(model.n_support),
                         np.int32(seq_len),
                         np.int32(d_lut.shape[0]),
@@ -1809,58 +2300,364 @@ def ism(
                         d_out,
                     ),
                 )
-        m_mat = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
-    elif not is_multi:
-        q_p = pack_2bit(codes)
-        sv_p = model._ensure_packed()
-        if model.encoding == "onehot":
-            lut_h = np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64))
-            m_mat = _accum_onehot_packed_f64(q_p, sv_p, model.dual_coef, lut_h, seq_len)
-        else:
-            q_nz = pack_nonzero_mask(q_p, "r_treatment")
-            exp_lut = build_exp_lut(model.gamma, seq_len, dtype=np.float64)
-            m_mat = _accum_rtreatment_ism_packed_f64(
-                q_p, q_nz, sv_p, model.dual_coef, exp_lut, seq_len
-            )
-    else:
-        q_p = pack_2bit_multi(codes)
-        sv_p = model._ensure_packed()
-        if model.encoding == "onehot":
-            lut_h = np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64))
-            m_mat = _accum_onehot_multi_f64(q_p, sv_p, model.dual_coef, lut_h, seq_len)
-        else:
-            q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
-            exp_lut = build_exp_lut(model.gamma, seq_len, dtype=np.float64)
-            m_mat = _accum_rtreatment_ism_multi_f64(
-                q_p, q_nz, sv_p, model.dual_coef, exp_lut, seq_len
-            )
+        return cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
 
-    # Convert accumulated M[j, a, p] -> exact mutation delta [j, b, p]
-    pos_dist = pos_dist_i8.astype(np.float64)  # (L, 4, 4)
+    sv_p = model._ensure_packed()
+    sv_par = _use_cpu_sv_parallel(n_b, model.n_support, seq_len)
+    if not is_multi:
+        q_p = pack_2bit(codes_b)
+        if model.encoding == "onehot":
+            fn = _accum_onehot_packed_small_q_f64 if sv_par else _accum_onehot_packed_f64
+            return fn(q_p, sv_p, model.dual_coef, lut_host, seq_len)
+        q_nz = pack_nonzero_mask(q_p, "r_treatment")
+        fn = (
+            _accum_rtreatment_ism_packed_small_q_f64
+            if sv_par
+            else _accum_rtreatment_ism_packed_f64
+        )
+        return fn(q_p, q_nz, sv_p, model.dual_coef, lut_host, seq_len)
+
+    q_p = pack_2bit_multi(codes_b)
+    if model.encoding == "onehot":
+        fn = _accum_onehot_multi_small_q_f64 if sv_par else _accum_onehot_multi_f64
+        return fn(q_p, sv_p, model.dual_coef, lut_host, seq_len)
+    q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
+    fn = _accum_rtreatment_ism_multi_small_q_f64 if sv_par else _accum_rtreatment_ism_multi_f64
+    return fn(q_p, q_nz, sv_p, model.dual_coef, lut_host, seq_len)
+
+
+def _accum_explain_uniform_batch(
+    model: HarpeSVR,
+    codes_b: np.ndarray,
+    resolved: str,
+    mult_lut: np.ndarray,
+    d_lut=None,
+) -> np.ndarray:
+    """Accumulate G[j, a, p] for a single batch of uniform-reference explain queries."""
+    n_b, seq_len = codes_b.shape
+    is_multi = seq_len > 32
+    if resolved == "cupy":
+        import cupy as cp
+
+        q_p = pack_2bit_multi(codes_b) if is_multi else pack_2bit(codes_b)
+        n_words = int(q_p.shape[1]) if is_multi else 1
+        d_sv, d_coef = _get_gpu_sv_coef(model)
+        d_q = cp.asarray(q_p, dtype=cp.uint64)
+        grid, block, n_splits, sv_per_split = _gpu_attr_launch(
+            n_b, model.n_support, seq_len, n_words, is_multi
+        )
+        d_out = cp.empty((n_splits, n_b, 4, seq_len), dtype=cp.float64)
+        if model.encoding == "onehot":
+            if is_multi:
+                _get_attr_kernel("harpe_accum_onehot_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_b),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(n_words),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                _get_attr_kernel("harpe_accum_onehot_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_b),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(d_lut.shape[0]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+        else:
+            if is_multi:
+                d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_explain_multi_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_b),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(n_words),
+                        np.int32(mult_lut.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+            else:
+                d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
+                _get_attr_kernel("harpe_accum_rtreatment_explain_f64")(
+                    grid,
+                    block,
+                    (
+                        d_q,
+                        d_qn,
+                        d_sv,
+                        d_coef,
+                        d_lut,
+                        np.int32(n_b),
+                        np.int32(model.n_support),
+                        np.int32(seq_len),
+                        np.int32(mult_lut.shape[1]),
+                        np.int32(sv_per_split),
+                        d_out,
+                    ),
+                )
+        return cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
+
+    sv_p = model._ensure_packed()
+    sv_par = _use_cpu_sv_parallel(n_b, model.n_support, seq_len)
+    if not is_multi:
+        q_p = pack_2bit(codes_b)
+        if model.encoding == "onehot":
+            fn = _accum_onehot_packed_small_q_f64 if sv_par else _accum_onehot_packed_f64
+            return fn(q_p, sv_p, model.dual_coef, mult_lut, seq_len)
+        q_nz = pack_nonzero_mask(q_p, "r_treatment")
+        fn = (
+            _accum_rtreatment_explain_packed_small_q_f64
+            if sv_par
+            else _accum_rtreatment_explain_packed_f64
+        )
+        return fn(q_p, q_nz, sv_p, model.dual_coef, mult_lut, seq_len)
+
+    q_p = pack_2bit_multi(codes_b)
+    if model.encoding == "onehot":
+        fn = _accum_onehot_multi_small_q_f64 if sv_par else _accum_onehot_multi_f64
+        return fn(q_p, sv_p, model.dual_coef, mult_lut, seq_len)
+    q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
+    fn = (
+        _accum_rtreatment_explain_multi_small_q_f64
+        if sv_par
+        else _accum_rtreatment_explain_multi_f64
+    )
+    return fn(q_p, q_nz, sv_p, model.dual_coef, mult_lut, seq_len)
+
+
+def _accum_explain_ref_batch(
+    model: HarpeSVR,
+    q_flat: np.ndarray,
+    r_flat: np.ndarray,
+    resolved: str,
+    mult_lut_2d: np.ndarray,
+    eff_batch: int,
+    d_lut=None,
+) -> np.ndarray:
+    """Accumulate G[j, a, p] for paired (q_flat, r_flat) with bounded GPU batching."""
+    n_pairs, seq_len = q_flat.shape
+    is_multi = seq_len > 32
+    if resolved == "cupy":
+        import cupy as cp
+
+        d_sv, d_coef = _get_gpu_sv_coef(model)
+        g_out = np.empty((n_pairs, 4, seq_len), dtype=np.float64)
+        for p_start in range(0, n_pairs, eff_batch):
+            p_end = min(p_start + eff_batch, n_pairs)
+            b_n = p_end - p_start
+            q_p = pack_2bit_multi(q_flat[p_start:p_end]) if is_multi else pack_2bit(q_flat[p_start:p_end])
+            r_p = pack_2bit_multi(r_flat[p_start:p_end]) if is_multi else pack_2bit(r_flat[p_start:p_end])
+            n_words = int(q_p.shape[1]) if is_multi else 1
+            d_q = cp.asarray(q_p, dtype=cp.uint64)
+            d_r = cp.asarray(r_p, dtype=cp.uint64)
+            grid, block, n_splits, sv_per_split = _gpu_attr_launch(
+                b_n, model.n_support, seq_len, n_words, is_multi
+            )
+            d_out = cp.empty((n_splits, b_n, 4, seq_len), dtype=cp.float64)
+            if model.encoding == "onehot":
+                if is_multi:
+                    _get_attr_kernel("harpe_accum_onehot_ref_multi_f64")(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_r,
+                            d_sv,
+                            d_coef,
+                            d_lut,
+                            np.int32(b_n),
+                            np.int32(model.n_support),
+                            np.int32(seq_len),
+                            np.int32(n_words),
+                            np.int32(mult_lut_2d.shape[1]),
+                            np.int32(sv_per_split),
+                            d_out,
+                        ),
+                    )
+                else:
+                    _get_attr_kernel("harpe_accum_onehot_ref_f64")(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_r,
+                            d_sv,
+                            d_coef,
+                            d_lut,
+                            np.int32(b_n),
+                            np.int32(model.n_support),
+                            np.int32(seq_len),
+                            np.int32(mult_lut_2d.shape[1]),
+                            np.int32(sv_per_split),
+                            d_out,
+                        ),
+                    )
+            else:
+                if is_multi:
+                    d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
+                    d_rn = cp.asarray(pack_nonzero_mask_multi(r_p, "r_treatment"), dtype=cp.uint64)
+                    _get_attr_kernel("harpe_accum_rtreatment_ref_multi_f64")(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_qn,
+                            d_r,
+                            d_rn,
+                            d_sv,
+                            d_coef,
+                            d_lut,
+                            np.int32(b_n),
+                            np.int32(model.n_support),
+                            np.int32(seq_len),
+                            np.int32(n_words),
+                            np.int32(mult_lut_2d.shape[1]),
+                            np.int32(sv_per_split),
+                            d_out,
+                        ),
+                    )
+                else:
+                    d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
+                    d_rn = cp.asarray(pack_nonzero_mask(r_p, "r_treatment"), dtype=cp.uint64)
+                    _get_attr_kernel("harpe_accum_rtreatment_ref_f64")(
+                        grid,
+                        block,
+                        (
+                            d_q,
+                            d_qn,
+                            d_r,
+                            d_rn,
+                            d_sv,
+                            d_coef,
+                            d_lut,
+                            np.int32(b_n),
+                            np.int32(model.n_support),
+                            np.int32(seq_len),
+                            np.int32(mult_lut_2d.shape[1]),
+                            np.int32(sv_per_split),
+                            d_out,
+                        ),
+                    )
+            g_out[p_start:p_end] = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
+        return g_out
+
+    sv_p = model._ensure_packed()
+    sv_par = _use_cpu_sv_parallel(n_pairs, model.n_support, seq_len)
+    if not is_multi:
+        q_p = pack_2bit(q_flat)
+        r_p = pack_2bit(r_flat)
+        if model.encoding == "onehot":
+            fn = _accum_onehot_ref_packed_small_q_f64 if sv_par else _accum_onehot_ref_packed_f64
+            return fn(q_p, r_p, sv_p, model.dual_coef, mult_lut_2d, seq_len)
+        q_nz = pack_nonzero_mask(q_p, "r_treatment")
+        r_nz = pack_nonzero_mask(r_p, "r_treatment")
+        fn = (
+            _accum_rtreatment_ref_packed_small_q_f64
+            if sv_par
+            else _accum_rtreatment_ref_packed_f64
+        )
+        return fn(q_p, q_nz, r_p, r_nz, sv_p, model.dual_coef, mult_lut_2d, seq_len)
+
+    q_p = pack_2bit_multi(q_flat)
+    r_p = pack_2bit_multi(r_flat)
+    if model.encoding == "onehot":
+        fn = _accum_onehot_ref_multi_small_q_f64 if sv_par else _accum_onehot_ref_multi_f64
+        return fn(q_p, r_p, sv_p, model.dual_coef, mult_lut_2d, seq_len)
+    q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
+    r_nz = pack_nonzero_mask_multi(r_p, "r_treatment")
+    fn = _accum_rtreatment_ref_multi_small_q_f64 if sv_par else _accum_rtreatment_ref_multi_f64
+    return fn(q_p, q_nz, r_p, r_nz, sv_p, model.dual_coef, mult_lut_2d, seq_len)
+
+
+def ism(
+    model: HarpeSVR,
+    sequences: Sequence[str] | np.ndarray,
+    *,
+    backend: BackendName = "auto",
+    space: AttrSpace = "output",
+    dtype: str | np.dtype | type = np.float64,
+    batch_size: int | None = None,
+) -> np.ndarray:
+    """Compute exact single-base In-Silico Mutagenesis (ISM) deltas in a single pass.
+
+    Returns an array of shape ``(N, 4, L)`` where entry ``[i, b, p]`` is
+    ``score(seq_i with pos p mutated to base b) - score(seq_i)`` for
+    ``b in {0: A, 1: C, 2: G, 3: T}`` (always ``0.0`` at the reference base).
+    """
+    codes, _ = encode_uint8(sequences, expected_length=model.seq_length, allow_ambiguous=False)
+    out_dtype = np.dtype(dtype)
+    n_q, seq_len = codes.shape
+    if n_q == 0:
+        return np.empty((0, 4, seq_len), dtype=out_dtype)
+
+    resolved = _resolve_attr_backend(model, backend, n_q)
+    eff_batch = _resolve_attr_batch_size(batch_size, seq_len)
+
+    pos_dist = build_pos_dist_table(seq_len, model.encoding).astype(np.float64)
     # Factor table F[p, ref, alt, sv_base] = exp(-gamma * (d(alt, sv) - d(ref, sv))) - 1
     diff_d = pos_dist[:, None, :, :] - pos_dist[:, :, None, :]  # (L, ref=4, alt=4, sv=4)
     factors = np.expm1(-model.gamma * diff_d)  # (L, 4, 4, 4)
 
-    # Gather factors for each query's reference base at each position: (N, L, alt=4, sv=4)
-    p_idx = np.arange(seq_len)[None, :]
-    f_sel = factors[p_idx, codes]  # (N, L, 4, 4)
-    # Contract over sv_base: m_mat is (N, 4, L) -> (N, L, 4)
-    delta_raw = np.einsum("nlab,nlb->nal", f_sel, np.swapaxes(m_mat, 1, 2))
-    delta_lin = delta_raw * model.y_scale
-
-    if space == "output" and model.target_transform == "log1p":
-        # Reference linear score per query from sum_a M[j, a, 0] + intercept
-        ref_lin = (model.intercept + np.sum(m_mat[:, :, 0], axis=1)) * model.y_scale + model.y_center
-        ref_out = np.expm1(ref_lin)[:, None, None]
-        mut_out = np.expm1(ref_lin[:, None, None] + delta_lin)
-        deltas = mut_out - ref_out
+    if model.encoding == "onehot":
+        lut_host = np.exp(-2.0 * model.gamma * np.arange(seq_len + 1, dtype=np.float64))
     else:
-        deltas = delta_lin
+        lut_host = build_exp_lut(model.gamma, seq_len, dtype=np.float64)
 
-    # Enforce exact 0.0 on reference bases
-    row_idx = np.arange(n_q)[:, None]
-    deltas[row_idx, codes, p_idx] = 0.0
-    return deltas.astype(out_dtype, copy=False)
+    d_lut = None
+    if resolved == "cupy":
+        import cupy as cp
+
+        d_lut = cp.asarray(lut_host, dtype=cp.float64)
+
+    out = np.empty((n_q, 4, seq_len), dtype=out_dtype)
+    p_idx = np.arange(seq_len)[None, :]
+    for start in range(0, n_q, eff_batch):
+        end = min(start + eff_batch, n_q)
+        codes_b = codes[start:end]
+        b_n = end - start
+        m_mat = _accum_ism_batch(model, codes_b, resolved, lut_host, d_lut=d_lut)
+        f_sel = factors[p_idx, codes_b]  # (b_n, L, 4, 4)
+        delta_lin = np.einsum("nlab,nlb->nal", f_sel, np.swapaxes(m_mat, 1, 2)) * model.y_scale
+
+        if space == "output" and model.target_transform == "log1p":
+            ref_lin = (model.intercept + np.sum(m_mat[:, :, 0], axis=1)) * model.y_scale + model.y_center
+            ref_out = np.expm1(ref_lin)[:, None, None]
+            deltas = np.expm1(ref_lin[:, None, None] + delta_lin) - ref_out
+        else:
+            deltas = delta_lin
+
+        row_idx = np.arange(b_n)[:, None]
+        deltas[row_idx, codes_b, p_idx] = 0.0
+        out[start:end] = deltas.astype(out_dtype, copy=False)
+
+    return out
 
 
 def _explain_with_references(
@@ -1872,185 +2669,75 @@ def _explain_with_references(
     resolved: str,
     space: AttrSpace,
     out_dtype: np.dtype,
-) -> np.ndarray:
+    batch_size: int | None,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Compute exact DeepLIFT attributions against concrete reference sequences ``[N, K, L]``."""
     n_q, n_ref, seq_len = ref_codes_3d.shape
-    n_pairs = n_q * n_ref
-    q_flat = np.ascontiguousarray(np.repeat(codes, n_ref, axis=0), dtype=np.uint8)
-    r_flat = np.ascontiguousarray(ref_codes_3d.reshape(n_pairs, seq_len), dtype=np.uint8)
+    eff_batch = _resolve_attr_batch_size(batch_size, seq_len)
+    q_batch = max(1, eff_batch // n_ref)
 
     mult_lut_2d, pos_dist = _build_ref_mult_lut(model.gamma, seq_len, model.encoding)
-    is_multi = seq_len > 32
-
+    d_lut = None
     if resolved == "cupy":
         import cupy as cp
 
-        q_p = pack_2bit_multi(q_flat) if is_multi else pack_2bit(q_flat)
-        r_p = pack_2bit_multi(r_flat) if is_multi else pack_2bit(r_flat)
-        d_sv, d_coef = _get_gpu_sv_coef(model)
-        d_q = cp.asarray(q_p, dtype=cp.uint64)
-        d_r = cp.asarray(r_p, dtype=cp.uint64)
         d_lut = cp.asarray(mult_lut_2d, dtype=cp.float64)
-        if is_multi:
-            n_words = int(q_p.shape[1])
-            grid_x = (n_pairs + 127) // 128
-            n_splits = min(
-                64,
-                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
-                max(1, model.n_support // 1024),
-            )
-            grid = (grid_x, n_splits, n_words)
-            block = (128,)
-        else:
-            grid_x = (n_pairs + 255) // 256
-            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
-            grid = (grid_x, n_splits)
-            block = (256,)
-        sv_per_split = (model.n_support + n_splits - 1) // n_splits
-        d_out = cp.empty((n_splits, n_pairs, 4, seq_len), dtype=cp.float64)
-        if model.encoding == "onehot":
-            if is_multi:
-                _get_attr_kernel("harpe_accum_onehot_ref_multi_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_r,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_pairs),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(q_p.shape[1]),
-                        np.int32(mult_lut_2d.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-            else:
-                _get_attr_kernel("harpe_accum_onehot_ref_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_r,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_pairs),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(mult_lut_2d.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-        else:
-            if is_multi:
-                d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
-                d_rn = cp.asarray(pack_nonzero_mask_multi(r_p, "r_treatment"), dtype=cp.uint64)
-                _get_attr_kernel("harpe_accum_rtreatment_ref_multi_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_qn,
-                        d_r,
-                        d_rn,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_pairs),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(q_p.shape[1]),
-                        np.int32(mult_lut_2d.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-            else:
-                d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
-                d_rn = cp.asarray(pack_nonzero_mask(r_p, "r_treatment"), dtype=cp.uint64)
-                _get_attr_kernel("harpe_accum_rtreatment_ref_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_qn,
-                        d_r,
-                        d_rn,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_pairs),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(mult_lut_2d.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-        g_mat = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
-    elif not is_multi:
-        q_p = pack_2bit(q_flat)
-        r_p = pack_2bit(r_flat)
-        sv_p = model._ensure_packed()
-        if model.encoding == "onehot":
-            g_mat = _accum_onehot_ref_packed_f64(
-                q_p, r_p, sv_p, model.dual_coef, mult_lut_2d, seq_len
-            )
-        else:
-            q_nz = pack_nonzero_mask(q_p, "r_treatment")
-            r_nz = pack_nonzero_mask(r_p, "r_treatment")
-            g_mat = _accum_rtreatment_ref_packed_f64(
-                q_p, q_nz, r_p, r_nz, sv_p, model.dual_coef, mult_lut_2d, seq_len
-            )
-    else:
-        q_p = pack_2bit_multi(q_flat)
-        r_p = pack_2bit_multi(r_flat)
-        sv_p = model._ensure_packed()
-        if model.encoding == "onehot":
-            g_mat = _accum_onehot_ref_multi_f64(
-                q_p, r_p, sv_p, model.dual_coef, mult_lut_2d, seq_len
-            )
-        else:
-            q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
-            r_nz = pack_nonzero_mask_multi(r_p, "r_treatment")
-            g_mat = _accum_rtreatment_ref_multi_f64(
-                q_p, q_nz, r_p, r_nz, sv_p, model.dual_coef, mult_lut_2d, seq_len
-            )
 
-    # H[j, b, p] = y_scale * sum_a G[j, a, p] * (d_p(b, a) - d_p(r[j, p], a))
-    s_mat = np.einsum("jap,pba->jbp", g_mat, pos_dist)
-    row_p = np.arange(n_pairs)[:, None]
+    need_log1p = space == "output" and model.target_transform == "log1p"
     p_idx = np.arange(seq_len)[None, :]
-    s_ref = s_mat[row_p, r_flat, p_idx]
-    hyp_pairs = (s_mat - s_ref[:, None, :]) * model.y_scale
 
-    if space == "output" and model.target_transform == "log1p":
-        f_lin_q = model._predict_core(
-            codes, resolved, np.dtype(np.float64), None, apply_transform=False
+    hyp_out = np.empty((n_q, 4, seq_len), dtype=out_dtype) if mode in ("hypothetical", "both") else None
+    imp_out = np.empty((n_q, 4, seq_len), dtype=out_dtype) if mode in ("importance", "both") else None
+
+    for q_start in range(0, n_q, q_batch):
+        q_end = min(q_start + q_batch, n_q)
+        b_q = q_end - q_start
+        b_pairs = b_q * n_ref
+        codes_b = codes[q_start:q_end]
+        q_flat = np.ascontiguousarray(np.repeat(codes_b, n_ref, axis=0), dtype=np.uint8)
+        r_flat = np.ascontiguousarray(
+            ref_codes_3d[q_start:q_end].reshape(b_pairs, seq_len), dtype=np.uint8
         )
-        f_lin_q_pairs = np.repeat(f_lin_q, n_ref)
-        delta_lin = np.sum(hyp_pairs[row_p, q_flat, p_idx], axis=1)
-        f_lin_r_pairs = f_lin_q_pairs - delta_lin
-        delta_out = np.expm1(f_lin_q_pairs) - np.expm1(f_lin_r_pairs)
-        safe_d = np.where(np.abs(delta_lin) > 1e-12, delta_lin, 1.0)
-        scale = np.where(np.abs(delta_lin) > 1e-12, delta_out / safe_d, np.exp(f_lin_q_pairs))
-        hyp_pairs = hyp_pairs * scale[:, None, None]
 
-    hyp = hyp_pairs.reshape(n_q, n_ref, 4, seq_len).mean(axis=1)
+        g_mat = _accum_explain_ref_batch(
+            model, q_flat, r_flat, resolved, mult_lut_2d, eff_batch, d_lut=d_lut
+        )
+
+        # H[j, b, p] = y_scale * sum_a G[j, a, p] * (d_p(b, a) - d_p(r[j, p], a))
+        s_mat = np.einsum("jap,pba->jbp", g_mat, pos_dist)
+        row_p = np.arange(b_pairs)[:, None]
+        s_ref = s_mat[row_p, r_flat, p_idx]
+        hyp_pairs = (s_mat - s_ref[:, None, :]) * model.y_scale
+
+        if need_log1p:
+            f_lin_q = model._predict_core(
+                codes_b, resolved, np.dtype(np.float64), None, apply_transform=False
+            )
+            f_lin_q_pairs = np.repeat(f_lin_q, n_ref)
+            delta_lin = np.sum(hyp_pairs[row_p, q_flat, p_idx], axis=1)
+            f_lin_r_pairs = f_lin_q_pairs - delta_lin
+            delta_out = np.expm1(f_lin_q_pairs) - np.expm1(f_lin_r_pairs)
+            safe_d = np.where(np.abs(delta_lin) > 1e-12, delta_lin, 1.0)
+            scale = np.where(np.abs(delta_lin) > 1e-12, delta_out / safe_d, np.exp(f_lin_q_pairs))
+            hyp_pairs = hyp_pairs * scale[:, None, None]
+
+        hyp_b = hyp_pairs.reshape(b_q, n_ref, 4, seq_len).mean(axis=1)
+        if hyp_out is not None:
+            hyp_out[q_start:q_end] = hyp_b.astype(out_dtype, copy=False)
+        if imp_out is not None:
+            imp_b = np.zeros_like(hyp_b)
+            row_q = np.arange(b_q)[:, None]
+            imp_b[row_q, codes_b, p_idx] = hyp_b[row_q, codes_b, p_idx]
+            imp_out[q_start:q_end] = imp_b.astype(out_dtype, copy=False)
+
     if mode == "hypothetical":
-        return hyp.astype(out_dtype, copy=False)
-
-    imp = np.zeros_like(hyp)
-    row_q = np.arange(n_q)[:, None]
-    imp[row_q, codes, p_idx] = hyp[row_q, codes, p_idx]
+        assert hyp_out is not None
+        return hyp_out
     if mode == "both":
-        return imp.astype(out_dtype, copy=False), hyp.astype(out_dtype, copy=False)
-    return imp.astype(out_dtype, copy=False)
+        assert imp_out is not None and hyp_out is not None
+        return imp_out, hyp_out
+    assert imp_out is not None
+    return imp_out
 
 
 def explain(
@@ -2065,6 +2752,7 @@ def explain(
     backend: BackendName = "auto",
     space: AttrSpace = "output",
     dtype: str | np.dtype | type = np.float64,
+    batch_size: int | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Compute exact GkmExplain / DeepLIFT base-level attributions in a single pass.
 
@@ -2105,6 +2793,9 @@ def explain(
         For ``target_transform="log1p"`` models, ``"output"`` rescales attributions via
         the exact DeepLIFT rule so completeness holds in raw ``expm1`` activity space;
         ``"linear"`` returns attributions in ``log1p`` energy space.
+    batch_size : int | None
+        Optional maximum number of query/reference items processed per GPU/host batch
+        (defaults to an automatic 128 MB intermediate VRAM budget).
     """
     if mode not in ("importance", "hypothetical", "both"):
         raise ValueError(f"mode must be 'importance', 'hypothetical', or 'both', got {mode!r}.")
@@ -2139,159 +2830,56 @@ def explain(
             resolved=resolved,
             space=space,
             out_dtype=out_dtype,
+            batch_size=batch_size,
         )
 
+    eff_batch = _resolve_attr_batch_size(batch_size, seq_len)
     mult_lut, delta_dist = _build_explain_luts(model.gamma, seq_len, model.encoding)
-    is_multi = seq_len > 32
-
+    d_lut = None
     if resolved == "cupy":
         import cupy as cp
 
-        q_p = pack_2bit_multi(codes) if is_multi else pack_2bit(codes)
-        d_sv, d_coef = _get_gpu_sv_coef(model)
-        d_q = cp.asarray(q_p, dtype=cp.uint64)
-        if is_multi:
-            n_words = int(q_p.shape[1])
-            grid_x = (n_q + 127) // 128
-            n_splits = min(
-                64,
-                max(1, (256 + grid_x * n_words - 1) // (grid_x * n_words)),
-                max(1, model.n_support // 1024),
-            )
-            grid = (grid_x, n_splits, n_words)
-            block = (128,)
-        else:
-            grid_x = (n_q + 255) // 256
-            n_splits = min(64, max(1, (256 + grid_x - 1) // grid_x), max(1, model.n_support // 1024))
-            grid = (grid_x, n_splits)
-            block = (256,)
-        sv_per_split = (model.n_support + n_splits - 1) // n_splits
-        d_out = cp.empty((n_splits, n_q, 4, seq_len), dtype=cp.float64)
-        if model.encoding == "onehot":
-            d_lut = cp.asarray(mult_lut, dtype=cp.float64)
-            if is_multi:
-                _get_attr_kernel("harpe_accum_onehot_multi_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_q),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(q_p.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-            else:
-                _get_attr_kernel("harpe_accum_onehot_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_q),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(d_lut.shape[0]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-        else:
-            d_lut = cp.asarray(mult_lut, dtype=cp.float64)
-            if is_multi:
-                d_qn = cp.asarray(pack_nonzero_mask_multi(q_p, "r_treatment"), dtype=cp.uint64)
-                _get_attr_kernel("harpe_accum_rtreatment_explain_multi_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_qn,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_q),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(q_p.shape[1]),
-                        np.int32(mult_lut.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-            else:
-                d_qn = cp.asarray(pack_nonzero_mask(q_p, "r_treatment"), dtype=cp.uint64)
-                _get_attr_kernel("harpe_accum_rtreatment_explain_f64")(
-                    grid,
-                    block,
-                    (
-                        d_q,
-                        d_qn,
-                        d_sv,
-                        d_coef,
-                        d_lut,
-                        np.int32(n_q),
-                        np.int32(model.n_support),
-                        np.int32(seq_len),
-                        np.int32(mult_lut.shape[1]),
-                        np.int32(sv_per_split),
-                        d_out,
-                    ),
-                )
-        g_mat = cp.asnumpy(d_out[0] if n_splits == 1 else d_out.sum(axis=0))
-    elif not is_multi:
-        q_p = pack_2bit(codes)
-        sv_p = model._ensure_packed()
-        if model.encoding == "onehot":
-            g_mat = _accum_onehot_packed_f64(q_p, sv_p, model.dual_coef, mult_lut, seq_len)
-        else:
-            q_nz = pack_nonzero_mask(q_p, "r_treatment")
-            g_mat = _accum_rtreatment_explain_packed_f64(
-                q_p, q_nz, sv_p, model.dual_coef, mult_lut, seq_len
-            )
-    else:
-        q_p = pack_2bit_multi(codes)
-        sv_p = model._ensure_packed()
-        if model.encoding == "onehot":
-            g_mat = _accum_onehot_multi_f64(q_p, sv_p, model.dual_coef, mult_lut, seq_len)
-        else:
-            q_nz = pack_nonzero_mask_multi(q_p, "r_treatment")
-            g_mat = _accum_rtreatment_explain_multi_f64(
-                q_p, q_nz, sv_p, model.dual_coef, mult_lut, seq_len
-            )
+        d_lut = cp.asarray(mult_lut, dtype=cp.float64)
 
-    # hyp[n, b, p] = y_scale * sum_a g_mat[n, a, p] * delta_dist[p, b, a]
-    hyp = np.einsum("nap,pba->nbp", g_mat, delta_dist) * model.y_scale
+    need_log1p = space == "output" and model.target_transform == "log1p"
+    base_lin = baseline_score(model, space="linear") if need_log1p else 0.0
+    p_idx = np.arange(seq_len)[None, :]
 
-    if space == "output" and model.target_transform == "log1p":
-        base_lin = baseline_score(model, space="linear")
-        # Exact per-query sum of linear importances = f_lin(x) - base_lin
-        row_idx = np.arange(n_q)[:, None]
-        p_idx = np.arange(seq_len)[None, :]
-        delta_lin = np.sum(hyp[row_idx, codes, p_idx], axis=1)
-        f_lin = base_lin + delta_lin
-        delta_out = np.expm1(f_lin) - np.expm1(base_lin)
-        safe_d = np.where(np.abs(delta_lin) > 1e-12, delta_lin, 1.0)
-        scale = np.where(np.abs(delta_lin) > 1e-12, delta_out / safe_d, np.exp(base_lin))
-        hyp = hyp * scale[:, None, None]
+    hyp_out = np.empty((n_q, 4, seq_len), dtype=out_dtype) if mode in ("hypothetical", "both") else None
+    imp_out = np.empty((n_q, 4, seq_len), dtype=out_dtype) if mode in ("importance", "both") else None
+
+    for start in range(0, n_q, eff_batch):
+        end = min(start + eff_batch, n_q)
+        codes_b = codes[start:end]
+        b_n = end - start
+        g_mat = _accum_explain_uniform_batch(model, codes_b, resolved, mult_lut, d_lut=d_lut)
+        hyp_b = np.einsum("nap,pba->nbp", g_mat, delta_dist) * model.y_scale
+
+        if need_log1p:
+            row_idx = np.arange(b_n)[:, None]
+            delta_lin = np.sum(hyp_b[row_idx, codes_b, p_idx], axis=1)
+            f_lin = base_lin + delta_lin
+            delta_out = np.expm1(f_lin) - np.expm1(base_lin)
+            safe_d = np.where(np.abs(delta_lin) > 1e-12, delta_lin, 1.0)
+            scale = np.where(np.abs(delta_lin) > 1e-12, delta_out / safe_d, np.exp(base_lin))
+            hyp_b = hyp_b * scale[:, None, None]
+
+        if hyp_out is not None:
+            hyp_out[start:end] = hyp_b.astype(out_dtype, copy=False)
+        if imp_out is not None:
+            imp_b = np.zeros_like(hyp_b)
+            row_idx = np.arange(b_n)[:, None]
+            imp_b[row_idx, codes_b, p_idx] = hyp_b[row_idx, codes_b, p_idx]
+            imp_out[start:end] = imp_b.astype(out_dtype, copy=False)
 
     if mode == "hypothetical":
-        return hyp.astype(out_dtype, copy=False)
-
-    # mode == "importance" or "both": keep only the present nucleotide at each position
-    imp = np.zeros_like(hyp)
-    row_idx = np.arange(n_q)[:, None]
-    p_idx = np.arange(seq_len)[None, :]
-    imp[row_idx, codes, p_idx] = hyp[row_idx, codes, p_idx]
+        assert hyp_out is not None
+        return hyp_out
     if mode == "both":
-        return imp.astype(out_dtype, copy=False), hyp.astype(out_dtype, copy=False)
-    return imp.astype(out_dtype, copy=False)
+        assert imp_out is not None and hyp_out is not None
+        return imp_out, hyp_out
+    assert imp_out is not None
+    return imp_out
 
 
 def explain_variants(
@@ -2303,6 +2891,7 @@ def explain_variants(
     backend: BackendName = "auto",
     space: AttrSpace = "output",
     dtype: str | np.dtype | type = np.float64,
+    batch_size: int | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Decompose ``f(alt) - f(wt)`` across mutated positions via exact DeepLIFT.
 
@@ -2324,4 +2913,5 @@ def explain_variants(
         backend=backend,
         space=space,
         dtype=dtype,
+        batch_size=batch_size,
     )

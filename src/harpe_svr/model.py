@@ -592,11 +592,14 @@ class HarpeSVR:
         backend: BackendName = "auto",
         space: Literal["output", "linear"] = "output",
         dtype: str | np.dtype | type = np.float64,
+        batch_size: int | None = None,
     ) -> np.ndarray:
         """Compute exact single-base In-Silico Mutagenesis deltas ``[N, 4, L]`` in one pass."""
         from harpe_svr.explain import ism
 
-        return ism(self, sequences, backend=backend, space=space, dtype=dtype)
+        return ism(
+            self, sequences, backend=backend, space=space, dtype=dtype, batch_size=batch_size
+        )
 
     def explain(
         self,
@@ -610,6 +613,7 @@ class HarpeSVR:
         backend: BackendName = "auto",
         space: Literal["output", "linear"] = "output",
         dtype: str | np.dtype | type = np.float64,
+        batch_size: int | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Compute exact GkmExplain/DeepLIFT base attributions ``[N, 4, L]`` in one pass.
 
@@ -630,6 +634,8 @@ class HarpeSVR:
             alignment (``len(ref) == len(sequences)``), ``"broadcast"`` averages all
             references as a shared background panel for every query, and ``"auto"`` pairs
             when lengths match and broadcasts otherwise.
+        batch_size : int | None
+            Optional batch size override for bounded-memory GPU/host accumulation.
         """
         from harpe_svr.explain import explain
 
@@ -644,6 +650,7 @@ class HarpeSVR:
             backend=backend,
             space=space,
             dtype=dtype,
+            batch_size=batch_size,
         )
 
     def score_variants(
@@ -676,6 +683,7 @@ class HarpeSVR:
         backend: BackendName = "auto",
         space: Literal["output", "linear"] = "output",
         dtype: str | np.dtype | type = np.float64,
+        batch_size: int | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Decompose ``f(alt) - f(wt)`` across mutated positions via exact DeepLIFT."""
         from harpe_svr.explain import explain_variants
@@ -688,6 +696,7 @@ class HarpeSVR:
             backend=backend,
             space=space,
             dtype=dtype,
+            batch_size=batch_size,
         )
 
     def save(self, path: str | Path, *, include_lut: bool = False) -> Path:

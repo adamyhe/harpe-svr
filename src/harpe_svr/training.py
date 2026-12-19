@@ -6,6 +6,7 @@ format so inference always runs on the accelerated Numba / CuPy / LUT engines.
 
 from __future__ import annotations
 
+import copy
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -131,28 +132,21 @@ def _solve_spd(lhs: np.ndarray, rhs: np.ndarray) -> np.ndarray:
     return np.linalg.solve(lhs, rhs)
 
 
-def _fit_nystrom_krr(
+def _accumulate_nystrom_system(
     codes: np.ndarray,
     targets: np.ndarray,
     *,
     encoding: EncodingType,
     gamma: float,
-    alpha: float,
     n_landmarks: int,
     landmark_strategy: Literal["stratified", "random"],
     chunk_size: int,
     use_gpu: bool,
     rng: np.random.Generator,
-    tss_start: int | None,
-    tss_end: int | None,
-    name: str,
-) -> HarpeSVR:
-    """Fit an RBF Nyström Kernel Ridge model with exact unpenalized intercept.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool]:
+    """Build centered Nyström normal-equation matrices reusable across L2 ``alpha`` values.
 
-    Minimizes ``||K_Nm w + b 1 - y||_2^2 + alpha * w^T K_mm w`` jointly over ``(w, b)``:
-    eliminating ``b = y_mean - k_mean^T w`` gives the exact centered normal equations
-    ``(K_Nm^T K_Nm - N k_mean k_mean^T + alpha K_mm + jitter I) w = K_Nm^T (y - y_mean)``,
-    yielding ``y_hat(x) = sum_j w_j exp(-gamma ||x_j - x||^2) + b``.
+    Returns ``(lm_codes, ata_centered, aty, k_mean, k_mm, y_mean, used_gpu)``.
     """
     n, seq_len = codes.shape
     lm_idx = _select_landmarks(codes, targets, n_landmarks, landmark_strategy, rng)
@@ -162,8 +156,10 @@ def _fit_nystrom_krr(
     y_mean = float(np.mean(targets))
     y_centered = np.asarray(targets - y_mean, dtype=np.float64)
 
-    if use_gpu and cupy_available():
+    used_gpu = bool(use_gpu and cupy_available())
+    if used_gpu:
         import cupy as cp
+        from cupy.cuda import cublas, device
 
         is_multi = seq_len > 32
         lm_packed_host = pack_2bit_multi(lm_codes) if is_multi else pack_2bit(lm_codes)
@@ -183,36 +179,49 @@ def _fit_nystrom_krr(
             else:
                 d_lm_nz |= one
         d_lut = cp.asarray(lut_f64, dtype=cp.float64)
-        k_mm_f64 = cp.asnumpy(
+        k_mm = cp.asnumpy(
             rbf_gram_cupy(
                 d_lm_p, d_lm_p, seq_len, gamma, encoding, d_a_nz=d_lm_nz, d_b_nz=d_lm_nz, d_lut=d_lut
             )
         )
 
-        ata_gpu = cp.zeros((m, m), dtype=cp.float64)
+        # Fortran-ordered lower-triangle accumulation via cuBLAS DSYRK (half the flops of DGEMM)
+        ata_gpu = cp.zeros((m, m), dtype=cp.float64, order="F")
         aty_gpu = cp.zeros((m,), dtype=cp.float64)
         k_sum_gpu = cp.zeros((m,), dtype=cp.float64)
+        cublas_handle = device.get_cublas_handle()
+        one_f64 = np.array(1.0, dtype=np.float64)
 
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
+            b_n = end - start
             d_x_p = cp.asarray(all_packed[start:end], dtype=cp.uint64)
             k_b = rbf_gram_cupy(
                 d_x_p, d_lm_p, seq_len, gamma, encoding, d_b_nz=d_lm_nz, d_lut=d_lut
             )
-            # Exact float64 normal-equation accumulation prevents loss of positive-definiteness
-            # on ill-conditioned short-motif Gram matrices (e.g. Inr10 with large m).
-            ata_gpu += k_b.T @ k_b
+            # C-contiguous k_b (b_n, m) is column-major (m, b_n) = K_b^T
+            cublas.dsyrk(
+                cublas_handle,
+                cublas.CUBLAS_FILL_MODE_LOWER,
+                cublas.CUBLAS_OP_N,
+                m,
+                b_n,
+                one_f64.ctypes.data,
+                k_b.data.ptr,
+                m,
+                one_f64.ctypes.data,
+                ata_gpu.data.ptr,
+                m,
+            )
             y_b = cp.asarray(y_centered[start:end], dtype=cp.float64)
             aty_gpu += k_b.T @ y_b
             k_sum_gpu += cp.sum(k_b, axis=0)
 
         ata = cp.asnumpy(ata_gpu)
+        i_upper = np.triu_indices(m, k=1)
+        ata[i_upper] = ata.T[i_upper]
         aty = cp.asnumpy(aty_gpu)
         k_mean = cp.asnumpy(k_sum_gpu) / float(n)
-        lhs = ata - float(n) * np.outer(k_mean, k_mean) + float(alpha) * k_mm_f64
-        lhs[np.arange(m), np.arange(m)] += 1e-8
-        weights = _solve_spd(lhs, aty)
-        intercept = y_mean - float(np.dot(k_mean, weights))
     else:
         from scipy.linalg.blas import dsyrk
 
@@ -245,12 +254,34 @@ def _fit_nystrom_krr(
         # Mirror lower triangle to upper triangle for full symmetric LHS
         i_upper = np.triu_indices(m, k=1)
         ata[i_upper] = ata.T[i_upper]
-
         k_mean = k_sum / float(n)
-        lhs = ata - float(n) * np.outer(k_mean, k_mean) + float(alpha) * k_mm
-        lhs[np.arange(m), np.arange(m)] += 1e-8
-        weights = _solve_spd(lhs, aty)
-        intercept = y_mean - float(np.dot(k_mean, weights))
+
+    ata_centered = ata - float(n) * np.outer(k_mean, k_mean)
+    return lm_codes, ata_centered, aty, k_mean, k_mm, y_mean, used_gpu
+
+
+def _solve_nystrom_from_system(
+    lm_codes: np.ndarray,
+    ata_centered: np.ndarray,
+    aty: np.ndarray,
+    k_mean: np.ndarray,
+    k_mm: np.ndarray,
+    y_mean: float,
+    *,
+    encoding: EncodingType,
+    gamma: float,
+    alpha: float,
+    target_transform: TargetTransform,
+    tss_start: int | None,
+    tss_end: int | None,
+    name: str,
+) -> HarpeSVR:
+    """Solve centered Nyström normal equations for a given ``alpha`` and construct ``HarpeSVR``."""
+    m, seq_len = lm_codes.shape
+    lhs = ata_centered + float(alpha) * k_mm
+    lhs[np.arange(m), np.arange(m)] += 1e-8
+    weights = _solve_spd(lhs, aty)
+    intercept = y_mean - float(np.dot(k_mean, weights))
 
     return HarpeSVR(
         sv_codes=lm_codes,
@@ -259,6 +290,7 @@ def _fit_nystrom_krr(
         gamma=gamma,
         encoding=encoding,
         seq_length=seq_len,
+        target_transform=target_transform,
         tss_start=tss_start,
         tss_end=tss_end,
         name=name,
@@ -268,6 +300,58 @@ def _fit_nystrom_krr(
             "alpha": float(alpha),
             "gamma": float(gamma),
         },
+    )
+
+
+def _fit_nystrom_krr(
+    codes: np.ndarray,
+    targets: np.ndarray,
+    *,
+    encoding: EncodingType,
+    gamma: float,
+    alpha: float,
+    n_landmarks: int,
+    landmark_strategy: Literal["stratified", "random"],
+    chunk_size: int,
+    use_gpu: bool,
+    rng: np.random.Generator,
+    target_transform: TargetTransform,
+    tss_start: int | None,
+    tss_end: int | None,
+    name: str,
+) -> HarpeSVR:
+    """Fit an RBF Nyström Kernel Ridge model with exact unpenalized intercept.
+
+    Minimizes ``||K_Nm w + b 1 - y||_2^2 + alpha * w^T K_mm w`` jointly over ``(w, b)``:
+    eliminating ``b = y_mean - k_mean^T w`` gives the exact centered normal equations
+    ``(K_Nm^T K_Nm - N k_mean k_mean^T + alpha K_mm + jitter I) w = K_Nm^T (y - y_mean)``,
+    yielding ``y_hat(x) = sum_j w_j exp(-gamma ||x_j - x||^2) + b``.
+    """
+    lm_codes, ata_centered, aty, k_mean, k_mm, y_mean, _ = _accumulate_nystrom_system(
+        codes,
+        targets,
+        encoding=encoding,
+        gamma=gamma,
+        n_landmarks=n_landmarks,
+        landmark_strategy=landmark_strategy,
+        chunk_size=chunk_size,
+        use_gpu=use_gpu,
+        rng=rng,
+    )
+    return _solve_nystrom_from_system(
+        lm_codes,
+        ata_centered,
+        aty,
+        k_mean,
+        k_mm,
+        y_mean,
+        encoding=encoding,
+        gamma=gamma,
+        alpha=alpha,
+        target_transform=target_transform,
+        tss_start=tss_start,
+        tss_end=tss_end,
+        name=name,
     )
 
 
@@ -512,11 +596,11 @@ def train_svr(
             chunk_size=chunk_size,
             use_gpu=use_gpu,
             rng=rng,
+            target_transform=target_transform,
             tss_start=tss_start,
             tss_end=tss_end,
             name=name,
         )
-        model.target_transform = target_transform
         params = {
             "gamma": gamma,
             "alpha": alpha,
@@ -529,7 +613,8 @@ def train_svr(
         raise ValueError(f"Unknown training backend: {resolved!r}")
     fit_seconds = time.perf_counter() - t0
 
-    train_pred = model.predict(train_codes, deduplicate=False)
+    eval_backend = "numba" if (resolved == "nystrom" and not use_gpu) else "auto"
+    train_pred = model.predict(train_codes, backend=eval_backend, deduplicate=False)
     train_r2, train_pearson, train_spearman = _eval_metrics(train_y, train_pred)
 
     val_r2: float | None = None
@@ -538,7 +623,7 @@ def train_svr(
     n_val_out = 0
     if val_codes is not None and val_y is not None:
         n_val_out = val_codes.shape[0]
-        val_pred = model.predict(val_codes, deduplicate=False)
+        val_pred = model.predict(val_codes, backend=eval_backend, deduplicate=False)
         val_r2, val_pearson, val_spearman = _eval_metrics(val_y, val_pred)
 
     return TrainResult(
@@ -596,14 +681,116 @@ def grid_search_svr(
     best: TrainResult | None = None
 
     if resolved == "nystrom":
-        grid = [{"gamma": g, "alpha": a} for g in gammas for a in alphas]
-    else:
-        grid = [
-            {"C": c, "gamma": g, "epsilon": e}
-            for c in C_values
-            for g in gammas
-            for e in epsilons
-        ]
+        gamma_list = list(gammas)
+        alpha_list = list(alphas)
+        if not gamma_list or not alpha_list:
+            raise ValueError("Hyperparameter grid is empty.")
+        if target_transform not in ("none", "log1p"):
+            raise ValueError(f"Unsupported target_transform: {target_transform!r}")
+        if codes.shape[0] != y.shape[0]:
+            raise ValueError(
+                f"Number of sequences ({codes.shape[0]}) != number of targets ({y.shape[0]})."
+            )
+        if codes.shape[0] < 2:
+            raise ValueError("At least 2 sequences are required for training.")
+
+        rng = np.random.default_rng(random_state)
+        train_idx, val_idx = _split_train_val(y, val_fraction, stratify_bins, rng)
+        train_codes, train_y = codes[train_idx], y[train_idx]
+        val_codes, val_y = codes[val_idx], y[val_idx]
+        if target_transform == "log1p":
+            if np.any(train_y <= -1.0):
+                raise ValueError("target_transform='log1p' requires all training targets > -1.0.")
+            fit_y = np.log1p(train_y)
+        else:
+            fit_y = train_y
+
+        eval_backend = "numba" if not use_gpu else "auto"
+        for g in gamma_list:
+            t_accum0 = time.perf_counter()
+            lm_codes, ata_centered, aty, k_mean, k_mm, y_mean, used_gpu = (
+                _accumulate_nystrom_system(
+                    train_codes,
+                    fit_y,
+                    encoding=encoding,
+                    gamma=float(g),
+                    n_landmarks=n_landmarks,
+                    landmark_strategy=landmark_strategy,
+                    chunk_size=chunk_size,
+                    use_gpu=use_gpu,
+                    rng=copy.deepcopy(rng),
+                )
+            )
+            accum_s = time.perf_counter() - t_accum0
+            for idx_a, a in enumerate(alpha_list):
+                t_solve0 = time.perf_counter()
+                model = _solve_nystrom_from_system(
+                    lm_codes,
+                    ata_centered,
+                    aty,
+                    k_mean,
+                    k_mm,
+                    y_mean,
+                    encoding=encoding,
+                    gamma=float(g),
+                    alpha=float(a),
+                    target_transform=target_transform,
+                    tss_start=tss_start,
+                    tss_end=tss_end,
+                    name=name,
+                )
+                solve_s = time.perf_counter() - t_solve0
+                fit_s = accum_s + solve_s if idx_a == 0 else solve_s
+                train_pred = model.predict(train_codes, backend=eval_backend, deduplicate=False)
+                train_r2, train_pearson, train_spearman = _eval_metrics(train_y, train_pred)
+                val_pred = model.predict(val_codes, backend=eval_backend, deduplicate=False)
+                val_r2, val_pearson, val_spearman = _eval_metrics(val_y, val_pred)
+                res = TrainResult(
+                    model=model,
+                    backend="nystrom",
+                    fit_seconds=fit_s,
+                    n_train=train_codes.shape[0],
+                    n_val=val_codes.shape[0],
+                    train_r2=train_r2,
+                    train_pearson=train_pearson,
+                    train_spearman=train_spearman,
+                    val_r2=val_r2,
+                    val_pearson=val_pearson,
+                    val_spearman=val_spearman,
+                    params={
+                        "gamma": g,
+                        "alpha": a,
+                        "n_landmarks": model.n_support,
+                        "encoding": encoding,
+                        "target_transform": target_transform,
+                        "use_gpu": used_gpu,
+                    },
+                )
+                records.append(
+                    {
+                        "gamma": g,
+                        "alpha": a,
+                        "val_r2": res.val_r2,
+                        "val_pearson": res.val_pearson,
+                        "val_spearman": res.val_spearman,
+                        "train_r2": res.train_r2,
+                        "n_support": res.model.n_support,
+                        "fit_seconds": res.fit_seconds,
+                    }
+                )
+                if best is None or (
+                    res.val_r2 is not None and (best.val_r2 is None or res.val_r2 > best.val_r2)
+                ):
+                    best = res
+        assert best is not None
+        return best, records
+
+    grid = [
+        {"C": c, "gamma": g, "epsilon": e}
+        for c in C_values
+        for g in gammas
+        for e in epsilons
+    ]
     if not grid:
         raise ValueError("Hyperparameter grid is empty.")
 

@@ -335,3 +335,66 @@ def test_explain_mode_both_reference_mode_and_explain_variants(encoding: str) ->
     np.testing.assert_allclose(ev_paired, imp_paired, rtol=1e-13, atol=1e-13)
     with pytest.raises(ValueError, match="reference_mode='paired'"):
         explain_variants(model, ref_seqs[:2], q_seqs)
+
+
+@pytest.mark.parametrize("encoding", ["onehot", "r_treatment"])
+@pytest.mark.parametrize("seq_len", [12, 40])
+def test_explain_and_ism_cpu_sv_parallel_and_batching_parity(
+    encoding: str, seq_len: int
+) -> None:
+    # n_sv = 4500 >= 4096 triggers CPU SV-parallel small-batch path for n_q <= 16
+    model = _make_model(seq_len=seq_len, encoding=encoding, target_transform="log1p", n_sv=4500, seed=71)
+    rng = np.random.default_rng(71 + seq_len)
+    q = rng.integers(0, 4, size=(20, seq_len), dtype=np.uint8)
+    r = rng.integers(0, 4, size=(20, seq_len), dtype=np.uint8)
+
+    # Compare n_q=20 (query-parallel) against n_q=1 and n_q=3 (SV-parallel)
+    imp_large = model.explain(q, mode="importance", backend="numba")
+    imp_s1 = model.explain(q[:1], mode="importance", backend="numba")
+    imp_s3 = model.explain(q[:3], mode="importance", backend="numba")
+    np.testing.assert_allclose(imp_s1, imp_large[:1], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(imp_s3, imp_large[:3], rtol=1e-11, atol=1e-11)
+
+    ref_large = model.explain(q, mode="importance", reference=r, reference_mode="paired", backend="numba")
+    ref_s2 = model.explain(q[:2], mode="importance", reference=r[:2], reference_mode="paired", backend="numba")
+    np.testing.assert_allclose(ref_s2, ref_large[:2], rtol=1e-11, atol=1e-11)
+
+    ism_large = model.ism(q, backend="numba")
+    ism_s2 = model.ism(q[:2], backend="numba")
+    np.testing.assert_allclose(ism_s2, ism_large[:2], rtol=1e-11, atol=1e-11)
+
+    # Verify explicit small batch_size (including batch_size < n_shuffles) matches unbatched
+    if cupy_available():
+        e_full = model.explain(q[:7], mode="both", backend="cupy")
+        e_batched = model.explain(q[:7], mode="both", backend="cupy", batch_size=3)
+        np.testing.assert_allclose(e_batched[0], e_full[0], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(e_batched[1], e_full[1], rtol=1e-12, atol=1e-12)
+
+        shuf_full = model.explain(
+            q[:4], reference="dinuc_shuffle", n_shuffles=5, random_state=9, backend="cupy"
+        )
+        shuf_batched = model.explain(
+            q[:4], reference="dinuc_shuffle", n_shuffles=5, random_state=9, backend="cupy", batch_size=3
+        )
+        np.testing.assert_allclose(shuf_batched, shuf_full, rtol=1e-12, atol=1e-12)
+
+        ism_full = model.ism(q[:7], backend="cupy")
+        ism_batched = model.ism(q[:7], backend="cupy", batch_size=3)
+        np.testing.assert_allclose(ism_batched, ism_full, rtol=1e-12, atol=1e-12)
+
+
+def test_gpu_cache_shared_between_predict_and_explain() -> None:
+    if not cupy_available():
+        pytest.skip("CuPy GPU unavailable")
+    import cupy as cp
+
+    model = _make_model(seq_len=12, encoding="onehot", n_sv=64, seed=5)
+    q = ["ACGTACGTACGT"]
+    _ = model.predict(q, backend="cupy", dtype="float64")
+    _ = model.explain(q, backend="cupy")
+    dev_id = int(cp.cuda.Device().id)
+    shared = model._gpu_cache[(dev_id, "sv_coef_f64")]
+    pred_entry = model._gpu_cache[(dev_id, "onehot", "f64")]
+    assert pred_entry[0] is shared[0]
+    assert pred_entry[1] is shared[1]
+    assert (dev_id, "attr_sv_coef_f64") not in model._gpu_cache
