@@ -474,3 +474,222 @@ def test_cli_info_streaming_formats_variants_and_grid_search(tmp_path: Path) -> 
     )
     assert r_bench.exit_code == 0, r_bench.output
     assert "lut" in r_bench.output and "Explain benchmark" in r_bench.output and "ISM benchmark" in r_bench.output
+
+
+def test_cli_genomics_and_plotting(tmp_path: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    from harpe_svr import HarpeSVR, encode_uint8, genomic_tss_window, reverse_complement
+
+    tata_seq = "GTATAAAAGGCG"
+    inr_seq = "CCAGTCAGTC"
+    tata_codes, _ = encode_uint8([tata_seq], expected_length=12)
+    inr_codes, _ = encode_uint8([inr_seq], expected_length=10)
+
+    tata_path = tmp_path / "tata.npz"
+    inr_path = tmp_path / "inr.npz"
+    HarpeSVR(
+        name="tata_test",
+        encoding="onehot",
+        seq_length=12,
+        gamma=0.25,
+        intercept=0.0,
+        sv_codes=tata_codes,
+        dual_coef=np.array([2.0], dtype=np.float64),
+        tss_start=-32,
+        tss_end=-21,
+    ).save(tata_path)
+    HarpeSVR(
+        name="inr_test",
+        encoding="onehot",
+        seq_length=10,
+        gamma=0.25,
+        intercept=0.0,
+        sv_codes=inr_codes,
+        dual_coef=np.array([2.0], dtype=np.float64),
+        tss_start=-4,
+        tss_end=6,
+    ).save(inr_path)
+
+    # Plant '+' promoter at TSS=60 and '-' promoter at TSS=150
+    buf = list("C" * 220)
+    buf[60 - 32 : 60 - 20] = list(tata_seq)
+    buf[60 - 4 : 60 + 6] = list(inr_seq)
+    ws_t, we_t = genomic_tss_window(150, -32, -21, "-")
+    ws_i, we_i = genomic_tss_window(150, -4, 6, "-")
+    buf[ws_t:we_t] = list(reverse_complement(tata_seq))
+    buf[ws_i:we_i] = list(reverse_complement(inr_seq))
+    chrom_seq = "".join(buf)
+
+    fa_path = tmp_path / "genome.fa"
+    fa_path.write_text(f">chr1\n{chrom_seq}\n", encoding="utf-8")
+    bed_path = tmp_path / "tss.bed"
+    bed_path.write_text(
+        "chr1\t60\t61\tgene_plus\t0\t+\nchr1\t150\t151\tgene_minus\t0\t-\n",
+        encoding="utf-8",
+    )
+    vcf_path = tmp_path / "vars.vcf"
+    vcf_path.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"chr1\t31\trs1\t{chrom_seq[30]}\tG\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+
+    # 1. promoters --bed --fasta
+    r_prom_bed = runner.invoke(
+        main,
+        [
+            "promoters",
+            "--bed",
+            str(bed_path),
+            "--fasta",
+            str(fa_path),
+            "-m",
+            str(tata_path),
+            "-m",
+            str(inr_path),
+            "--round",
+            "3",
+        ],
+    )
+    assert r_prom_bed.exit_code == 0, r_prom_bed.output
+    p_lines = r_prom_bed.output.strip().splitlines()
+    assert len(p_lines) == 3
+    assert p_lines[0].startswith("chrom\tstart\tend\tname\tscore\tstrand\t")
+    assert p_lines[1].endswith("\t2.000\t2.000")
+    assert p_lines[2].endswith("\t2.000\t2.000")
+
+    # promoters validation errors
+    assert runner.invoke(main, ["promoters", "--bed", str(bed_path), "-m", str(tata_path)]).exit_code != 0
+    assert runner.invoke(main, ["promoters", "-m", str(tata_path)]).exit_code != 0
+
+    # 2. variants --vcf --bed --fasta --explain-out
+    vcf_attr = tmp_path / "vcf_attr.npz"
+    r_vcf = runner.invoke(
+        main,
+        [
+            "variants",
+            "-m",
+            str(tata_path),
+            "--vcf",
+            str(vcf_path),
+            "--bed",
+            str(bed_path),
+            "--fasta",
+            str(fa_path),
+            "--explain-out",
+            str(vcf_attr),
+        ],
+    )
+    assert r_vcf.exit_code == 0, r_vcf.output
+    v_lines = r_vcf.output.strip().splitlines()
+    assert len(v_lines) == 2
+    assert v_lines[0].startswith("chrom\tpos\tvar_id\tref\talt\ttss_name\t")
+    assert "rs1" in v_lines[1] and "gene_plus" in v_lines[1]
+    v_npz = np.load(vcf_attr)
+    assert v_npz["attributions"].shape == (1, 4, 12)
+    assert list(v_npz["var_id"]) == ["rs1"]
+
+    # variants validation errors
+    assert runner.invoke(main, ["variants", "-m", str(tata_path), "--vcf", str(vcf_path)]).exit_code != 0
+
+    # 3. scan-promoters with --flex, --weight, --strand both, --top-k
+    r_sp = runner.invoke(
+        main,
+        [
+            "scan-promoters",
+            "-i",
+            str(fa_path),
+            "-m",
+            str(tata_path),
+            "-m",
+            str(inr_path),
+            "--weight",
+            f"{tata_path}=1.5",
+            "--flex",
+            f"{tata_path}=2",
+            "--strand",
+            "both",
+            "--top-k",
+            "2",
+        ],
+    )
+    assert r_sp.exit_code == 0, r_sp.output
+    sp_lines = [line.split("\t") for line in r_sp.output.strip().splitlines()]
+    assert len(sp_lines) == 3
+    assert sp_lines[0][:4] == ["seq_id", "tss_pos", "strand", "composite_score"]
+    top_hits = {(int(r[1]), r[2]) for r in sp_lines[1:]}
+    assert top_hits == {(60, "+"), (150, "-")}
+
+    # scan-promoters bad --flex / --weight
+    assert (
+        runner.invoke(
+            main,
+            ["scan-promoters", "-i", str(fa_path), "-m", str(tata_path), "--flex", "badformat"],
+        ).exit_code
+        != 0
+    )
+    assert (
+        runner.invoke(
+            main,
+            ["scan-promoters", "-i", str(fa_path), "-m", str(tata_path), "--weight", "unknown=1.0"],
+        ).exit_code
+        != 0
+    )
+
+    # 4. explain --plot and ism --plot (zero-dependency SVG)
+    seq_fa = tmp_path / "tata_seqs.fa"
+    seq_fa.write_text(f">q0\n{tata_seq}\n>q1\nAAAAAAAAAAAA\n", encoding="utf-8")
+    logo_svg = tmp_path / "logo.svg"
+    ism_svg = tmp_path / "ism.svg"
+    both_npz = tmp_path / "both.npz"
+    r_exp_plot = runner.invoke(
+        main,
+        [
+            "explain",
+            "-m",
+            str(tata_path),
+            "-i",
+            str(seq_fa),
+            "--mode",
+            "both",
+            "-o",
+            str(both_npz),
+            "--plot",
+            str(logo_svg),
+            "--plot-index",
+            "0",
+        ],
+    )
+    assert r_exp_plot.exit_code == 0, r_exp_plot.output
+    assert logo_svg.is_file()
+    ET.fromstring(logo_svg.read_text(encoding="utf-8"))
+
+    r_ism_plot = runner.invoke(
+        main,
+        [
+            "ism",
+            "-m",
+            str(tata_path),
+            "-i",
+            str(seq_fa),
+            "--plot",
+            str(ism_svg),
+            "--plot-index",
+            "1",
+        ],
+    )
+    assert r_ism_plot.exit_code == 0, r_ism_plot.output
+    assert ism_svg.is_file()
+    ET.fromstring(ism_svg.read_text(encoding="utf-8"))
+
+    # Out-of-range --plot-index fails cleanly
+    assert (
+        runner.invoke(
+            main,
+            ["ism", "-m", str(tata_path), "-i", str(seq_fa), "--plot", str(ism_svg), "--plot-index", "5"],
+        ).exit_code
+        != 0
+    )
