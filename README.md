@@ -6,8 +6,8 @@ Unified, accelerated Python package and CLI for the **HARPE-derived core promote
 
 - **All 11 official Kadonaga lab models** auto-downloaded from NCBI GEO and cached as compact `.npz` files—no R installation required.
 - **Fast, exact CPU & GPU inference** via Numba (CPU) and CuPy (CUDA GPU), matching `e1071::predict` and `sklearn.svm.SVR.predict` identically while scaling to millions of sequences per second.
-- **Exact $O(1)$ lookup tables** (`model.build_lut()`) for short motifs (`Inr10`, `TATA`) and **streaming sliding-window scanning** (`model.scan()`, `model.iter_scan()`) for arbitrary-length FASTA/genomic sequences.
-- **Single-pass sequence attribution** (`model.explain()` and `model.ism()`): exact GkmExplain/DeepLIFT base-level importance and hypothetical scores (uniform, dinucleotide-shuffle, or WT references) plus exact *in silico* mutagenesis.
+- **Exact $O(1)$ lookup tables** (`model.build_lut()`) for short motifs (`Inr10`, `TATA`), **streaming sliding-window scanning** (`model.scan()`, `model.iter_scan()`), and **genomic workflows** (`score_tss_bed()`, `score_vcf()`, `scan_promoters()`) supporting strand-aware FASTA, TSS BED, VCF SNVs/indels, and multi-element composite promoter discovery.
+- **Single-pass sequence attribution & plotting** (`model.explain()`, `model.ism()`, `save_logo()`, `save_ism()`): exact GkmExplain/DeepLIFT base-level importance and hypothetical scores plus exact *in silico* mutagenesis, with zero-dependency vector SVG logos/heatmaps (and optional Matplotlib PNG/PDF).
 - **Unified training API** supporting exact `sklearn` (CPU), exact `cuml` (RAPIDS GPU), and fast `nystrom` RBF Kernel Ridge (CPU/GPU) with optional `target_transform="log1p"`.
 
 ---
@@ -42,6 +42,9 @@ pip install -e ".[gpu]"
 # With exact GPU epsilon-SVR training (RAPIDS cuML, Linux/WSL2 CUDA 12)
 pip install -e ".[cuml]"          # or ".[all-gpu]" for CuPy + cuML
 
+# With fast indexed FASTA random access (pyfaidx) and/or Matplotlib PNG/PDF plotting
+pip install -e ".[genomics,plot]"
+
 # Development & test tools
 pip install -e ".[dev]"
 ```
@@ -73,9 +76,14 @@ both = dpr.scan(long_dna_sequence, stride=1, strand="both")
 # Optional O(1) lookup table for short motifs (Inr10 / TATA)
 inr10 = harpe_svr.load_model("human_inr10_tata_svrb")
 inr10.build_lut()
+
+# Strand-aware genomic workflows (TSS BED, VCF variants, composite multi-element scanning)
+records, tss_scores = harpe_svr.score_tss_bed("tss.bed", "hg38.fa", models)
+vcf_hits, vcf_attr = harpe_svr.score_vcf("variants.vcf.gz", "tss.bed", "hg38.fa", models["tata"], explain=True)
+comp = harpe_svr.scan_promoters(long_dna_sequence, models, flexibility={"tata": 2}, strand="both")
 ```
 
-### Per-nucleotide attribution (`explain` and `ism`)
+### Per-nucleotide attribution & plotting (`explain`, `ism`, `save_logo`, `save_ism`)
 
 ```python
 tata = harpe_svr.load_model("human_tata")
@@ -90,6 +98,10 @@ var_attr = tata.explain_variants("TTATATAAGGGG", ["TTCACTAAGAGG"])
 
 # Single-pass exact in silico mutagenesis (shape: [N, 4, L])
 delta = tata.ism(["TTATATAAGGGG"])
+
+# Save zero-dependency vector SVG plots (or .png/.pdf with `pip install harpe-svr[plot]`)
+harpe_svr.save_logo(imp[0], "tata_logo.svg", sequence="TTATATAAGGGG", tss_start=tata.tss_start)
+harpe_svr.save_ism(delta[0], "TTATATAAGGGG", "tata_ism.svg", tss_start=tata.tss_start)
 ```
 
 ### Training new models
@@ -124,10 +136,13 @@ harpe-svr download --all
 
 harpe-svr score -m human_dpr_svrb -i sequences.fa.gz -o scored.tsv.gz
 harpe-svr promoters -i promoters.tsv --tss-offset 50 -m human_tata -m human_inr10_dpr_svrb -m human_dpr_svrb -o out.tsv
+harpe-svr promoters --bed tss.bed --fasta hg38.fa -m human_tata -m human_inr10_dpr_svrb -m human_dpr_svrb -o tss_scores.tsv
 harpe-svr scan -m human_dpr_svrb -i regions.fa.gz --strand both --min-score 0.5 --format bed -o hits.bed
+harpe-svr scan-promoters -i regions.fa.gz -m human_tata -m human_inr10_dpr_svrb -m human_dpr_svrb --flex human_tata=2 --strand both --top-k 5 -o promoters.tsv
 harpe-svr variants -m human_tata -i variants.tsv --explain-out var_attr.npz -o var_scores.tsv
-harpe-svr explain -m human_tata -i sequences.fa --mode both --reference uniform -o modisco.npz
-harpe-svr ism -m human_tata -i sequences.fa -o ism_deltas.tsv
+harpe-svr variants -m human_tata --vcf variants.vcf.gz --bed tss.bed --fasta hg38.fa --explain-out vcf_attr.npz -o vcf_scores.tsv
+harpe-svr explain -m human_tata -i sequences.fa --mode both --reference uniform -o modisco.npz --plot logo.svg
+harpe-svr ism -m human_tata -i sequences.fa -o ism_deltas.tsv --plot ism.svg
 harpe-svr train -i harpe_data.tsv.gz -o custom.npz --backend nystrom --target-transform log1p
 harpe-svr benchmark -m human_dpr_svrb -n 10000 --explain --ism
 ```
