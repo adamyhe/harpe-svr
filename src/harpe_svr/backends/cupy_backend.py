@@ -1147,6 +1147,29 @@ def rbf_gram_cupy(
     raise ValueError(f"Unsupported encoding: {encoding!r}")
 
 
+def get_gpu_sv_coef_f64(
+    sv_packed: np.ndarray,
+    dual_coef: np.ndarray,
+    seq_len: int,
+    gpu_cache: dict | None = None,
+):
+    """Fetch or cache device-resident ``(d_sv_u64, d_coef_f64)`` shared across predict and explain."""
+    if not _HAS_CUPY:  # pragma: no cover
+        raise ImportError("CuPy is required for GPU caching.")
+    dev_id = int(cp.cuda.Device().id)
+    shared_key = (dev_id, "sv_coef_f64")
+    if gpu_cache is not None and shared_key in gpu_cache:
+        return gpu_cache[shared_key]
+    sv_host = np.ascontiguousarray(sv_packed.T) if seq_len > 32 else sv_packed
+    pair = (
+        cp.asarray(sv_host, dtype=cp.uint64),
+        cp.asarray(dual_coef, dtype=cp.float64),
+    )
+    if gpu_cache is not None:
+        gpu_cache[shared_key] = pair
+    return pair
+
+
 def predict_cupy(
     query_codes: np.ndarray,
     sv_codes: np.ndarray,
@@ -1206,9 +1229,13 @@ def predict_cupy(
         else:
             raise ValueError(f"Unsupported encoding: {encoding!r}")
 
-        sv_host = np.ascontiguousarray(sv_packed.T) if is_multi else sv_packed
         if use_df32:
-            d_sv = cp.asarray(sv_host.astype(np.uint32) if use_u32 else sv_host)
+            shared_key = (dev_id, "sv_coef_f64")
+            if (not use_u32) and gpu_cache is not None and shared_key in gpu_cache:
+                d_sv = gpu_cache[shared_key][0]
+            else:
+                sv_host = np.ascontiguousarray(sv_packed.T) if is_multi else sv_packed
+                d_sv = cp.asarray(sv_host.astype(np.uint32) if use_u32 else sv_host)
             c_hi, c_lo = _split_double_float(dual_coef)
             l_hi, l_lo = _split_double_float(lut64)
             cached = (
@@ -1219,9 +1246,10 @@ def predict_cupy(
                 cp.asarray(l_lo, dtype=cp.float32),
             )
         else:
+            d_sv, d_coef = get_gpu_sv_coef_f64(sv_packed, dual_coef, seq_len, gpu_cache)
             cached = (
-                cp.asarray(sv_host, dtype=cp.uint64),
-                cp.asarray(dual_coef, dtype=cp.float64),
+                d_sv,
+                d_coef,
                 cp.asarray(lut64, dtype=cp.float64),
             )
         if gpu_cache is not None:

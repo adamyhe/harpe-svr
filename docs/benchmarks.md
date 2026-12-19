@@ -24,7 +24,8 @@ All measurements below were recorded on an **AMD Ryzen 7 9800X3D (16 threads)** 
 | `onehot` | 138k seqs/s | **1.18M** / **3.42M seqs/s** (`diff 5.3e-13`) | 1.15M / **3.53M seqs/s** (`diff 3.8e-6`) | 15.5 ms / **6.5 ms** | 15.6 ms / **6.5 ms** |
 | `r_treatment` | 77k seqs/s | **1.30M** / **3.00M seqs/s** (`diff 4.3e-13`) | 1.17M / **2.78M seqs/s** (`diff 3.8e-6`) | 16.8 ms / **6.6 ms** | 17.2 ms / **6.7 ms** |
 
-- **Small-batch CPU (`n = 4`):** `0.07 ms` (`onehot`) and `0.11 ms` (`r_treatment`) via SV-parallel multi-word chunking.
+- **Small-batch CPU (`n = 4` `predict`):** `0.07 ms` (`onehot`) and `0.11 ms` (`r_treatment`) via SV-parallel multi-word chunking.
+- **Single-sequence CPU attribution (`n = 1`, SV-parallel):** `0.79 ms` (`explain`) / `0.34 ms` (`ism`) on 165k-SV DPR (`L = 19`, `r_treatment`); `1.21 ms` (`explain`) / `1.08 ms` (`ism`) on 50k-SV `L = 70` (`onehot`).
 
 ---
 
@@ -32,14 +33,14 @@ All measurements below were recorded on an **AMD Ryzen 7 9800X3D (16 threads)** 
 
 Measured on DPR-like `L = 19`, `onehot`, `target_transform="log1p"`:
 
-| Dataset Size ($N$) | Landmarks ($m$) | `sklearn` (CPU) | `nystrom` (Numba CPU, `dsyrk`) | `nystrom` (CuPy GPU, `f64`) |
+| Dataset Size ($N$) | Landmarks ($m$) | `sklearn` (CPU) | `nystrom` (Numba CPU, `dsyrk`) | `nystrom` (CuPy GPU, `f64` `dsyrk`) |
 | ---: | ---: | ---: | ---: | ---: |
 | 5,000 | 2,500 | 0.68 s | 0.56 s | **0.16 s** |
 | 20,000 | 4,096 | 11.16 s | **1.04 s** | 2.56 s |
-| 200,000 | 4,096 | *(~25–30 min est.)* | **6.88 s** | 8.22 s |
+| 200,000 | 4,096 | *(~25–30 min est.)* | 6.88 s | **6.10 s** |
 | 200,000 | 8,192 | *(~25–30 min est.)* | **21.87 s** | 33.16 s |
 
-*Note:* Consumer GeForce GPUs throttle `float64` `DGEMM` to 1:64 of FP32, so AVX-512 CPU `dsyrk` matches or beats GeForce `float64` GPU Nyström at large $m$. On datacenter GPUs (A100/H100/B200, 1:2 FP64), `float64` GPU Nyström scales ~10–20× faster than CPU. For exact GPU $\epsilon$-SVR training, install RAPIDS cuML (`pip install -e ".[cuml]"`).
+*Note:* Both CPU and GPU Nyström paths accumulate only the lower triangle via `dsyrk` (cuBLAS on GPU, BLAS on CPU), and `grid_search_svr(backend="nystrom")` reuses centered normal equations across all `alpha` values per `gamma`. Consumer GeForce GPUs throttle `float64` to 1:64 of FP32, while datacenter GPUs (A100/H100/B200, 1:2 FP64) scale ~10–20× faster than CPU. For exact GPU $\epsilon$-SVR training, install RAPIDS cuML (`pip install -e ".[cuml]"`).
 
 ---
 

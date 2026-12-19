@@ -213,3 +213,44 @@ def test_train_svr_log1p_transform_roundtrip_and_lut(backend: str, tmp_path) -> 
     loaded.build_lut(dtype="float64")
     p_lut = loaded.predict(seqs[:30], backend="lut", dtype="float64")
     np.testing.assert_allclose(p_lut, p_orig, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("use_gpu", [False, True])
+def test_grid_search_nystrom_alpha_reuse_matches_standalone(use_gpu: bool) -> None:
+    if use_gpu and not cupy_available():
+        pytest.skip("CuPy GPU unavailable")
+    seqs, y_lin = _make_synthetic_harpe(n=500, seq_len=10, seed=31)
+    y_pos = np.expm1(np.maximum(0.4 * y_lin + 0.6, 0.0))
+
+    best, table = grid_search_svr(
+        seqs,
+        y_pos,
+        backend="nystrom",
+        encoding="r_treatment",
+        gammas=(0.05, 0.15),
+        alphas=(0.1, 1.0, 10.0),
+        n_landmarks=150,
+        target_transform="log1p",
+        val_fraction=0.2,
+        use_gpu=use_gpu,
+        random_state=42,
+    )
+    assert len(table) == 6
+    # Every (gamma, alpha) in grid_search_svr must match standalone train_svr identically
+    for row in table:
+        single = train_svr(
+            seqs,
+            y_pos,
+            backend="nystrom",
+            encoding="r_treatment",
+            gamma=row["gamma"],
+            alpha=row["alpha"],
+            n_landmarks=150,
+            target_transform="log1p",
+            val_fraction=0.2,
+            use_gpu=use_gpu,
+            random_state=42,
+        )
+        assert row["val_r2"] == pytest.approx(single.val_r2, rel=1e-11, abs=1e-11)
+        assert row["train_r2"] == pytest.approx(single.train_r2, rel=1e-11, abs=1e-11)
+    assert best.val_r2 == max(r["val_r2"] for r in table)
