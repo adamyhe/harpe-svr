@@ -40,7 +40,7 @@ Measured on DPR-like `L = 19`, `onehot`, `target_transform="log1p"`:
 | 200,000 | 4,096 | *(~25–30 min est.)* | 6.88 s | **6.10 s** |
 | 200,000 | 8,192 | *(~25–30 min est.)* | **21.87 s** | 33.16 s |
 
-*Note:* Both CPU and GPU Nyström paths accumulate only the lower triangle via `dsyrk` (cuBLAS on GPU, BLAS on CPU), and `grid_search_svr(backend="nystrom")` reuses centered normal equations across all `alpha` values per `gamma`. Consumer GeForce GPUs throttle `float64` to 1:64 of FP32, while datacenter GPUs (A100/H100/B200, 1:2 FP64) scale ~10–20× faster than CPU. For exact GPU $\epsilon$-SVR training, install RAPIDS cuML (`pip install cuml-cu12`).
+*Note:* Both CPU and GPU Nyström paths accumulate only the lower triangle via `dsyrk` (cuBLAS on GPU, BLAS on CPU), and `grid_search_svr(backend="nystrom")` reuses centered normal equations across all `alpha` values per `gamma`. Consumer GeForce GPUs throttle `float64` to 1:64 of FP32, while datacenter GPUs (A100/H100/B200, 1:2 FP64) scale ~10–20× faster than CPU. For exact GPU $\epsilon$-SVR training, install GPU extras (`pip install -e ".[gpu]"`).
 
 ---
 

@@ -55,6 +55,7 @@ Issues = "https://github.com/adamyhe/harpe-svr/issues"
 [project.optional-dependencies]
 gpu = [
     "cupy-cuda12x[ctk]>=13.0",
+    "cuml-cu12>=25.10; sys_platform == 'linux'",
 ]
 plot = [
     "matplotlib>=3.7",
