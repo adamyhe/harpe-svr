@@ -556,7 +556,7 @@ def train_svr(
         if not cuml_available():
             raise ImportError(
                 "backend='cuml' requires RAPIDS cuML (Linux/WSL2 + NVIDIA GPU). "
-                "See https://docs.rapids.ai/install for installation instructions."
+                "Install with `pip install harpe-svr[gpu]`."
             )
         from cuml.svm import SVR as CuSVR
 

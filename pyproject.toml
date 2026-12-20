@@ -43,6 +43,7 @@ dependencies = [
     "click>=8.1",
     "pooch>=1.8",
     "joblib>=1.3",
+    "pyfaidx>=0.8",
     "scikit-learn>=1.3",
 ]
 
@@ -53,21 +54,15 @@ Issues = "https://github.com/adamyhe/harpe-svr/issues"
 
 [project.optional-dependencies]
 gpu = [
-    "cupy-cuda12x[ctk]>=13.0",
-]
-cuml = [
-    "cuml-cu12>=24.10",
-]
-all-gpu = [
-    "cupy-cuda12x[ctk]>=13.0",
-    "cuml-cu12>=24.10",
-]
-genomics = [
-    "pyfaidx>=0.8",
+    "cupy-cuda12x>=13.0",
+    "cuda-toolkit[cublas,cudart,nvrtc]==12.*",
+    "cuml-cu12>=25.10; sys_platform == 'linux'",
 ]
 plot = [
     "matplotlib>=3.7",
 ]
+
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",

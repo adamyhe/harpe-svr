@@ -33,20 +33,17 @@ Unified, accelerated Python package and CLI for the **HARPE-derived core promote
 ## Installation
 
 ```bash
-# Base install (CPU Numba inference + GEO fetcher + sklearn/Nyström training)
+# Base install (CPU Numba inference, GEO fetcher, pyfaidx FASTA indexing, sklearn/Nyström training)
 pip install -e .
 
-# With CUDA GPU inference & GPU Nyström training (CuPy)
+# With CUDA GPU inference, attribution, and GPU training (CuPy + RAPIDS cuML on Linux)
 pip install -e ".[gpu]"
 
-# With exact GPU epsilon-SVR training (RAPIDS cuML, Linux/WSL2 CUDA 12)
-pip install -e ".[cuml]"          # or ".[all-gpu]" for CuPy + cuML
+# With Matplotlib PNG/PDF plotting (.svg works with zero extra dependencies)
+pip install -e ".[plot]"
 
-# With fast indexed FASTA random access (pyfaidx) and/or Matplotlib PNG/PDF plotting
-pip install -e ".[genomics,plot]"
-
-# Development & test tools
-pip install -e ".[dev]"
+# Development & test tools (PEP 735 dependency group; requires pip >= 25.1 or uv)
+pip install -e . --group dev
 ```
 
 ---
