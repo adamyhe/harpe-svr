@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.21"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,7 +7,8 @@ name = "harpe-svr"
 version = "0.1.0"
 description = "Unified, accelerated Python package and CLI for Kadonaga lab HARPE-derived core promoter SVR models (DPR, TATA, Inr/TCT)."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [
     { name = "harpe-svr contributors" },
@@ -26,9 +27,8 @@ keywords = [
     "transcription",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -54,8 +54,10 @@ Issues = "https://github.com/adamyhe/harpe-svr/issues"
 
 [project.optional-dependencies]
 gpu = [
-    "cupy-cuda12x>=13.0",
-    "cuda-toolkit[cublas,cudart,nvrtc]==12.*",
+    "cupy-cuda12x>=13.0; sys_platform == 'linux' or sys_platform == 'win32'",
+    "cuda-toolkit[cublas,cudart,nvrtc]==12.*; sys_platform == 'linux' or sys_platform == 'win32'",
+]
+cuml = [
     "cuml-cu12>=25.10; sys_platform == 'linux'",
 ]
 plot = [

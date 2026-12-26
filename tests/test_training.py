@@ -254,3 +254,46 @@ def test_grid_search_nystrom_alpha_reuse_matches_standalone(use_gpu: bool) -> No
         assert row["val_r2"] == pytest.approx(single.val_r2, rel=1e-11, abs=1e-11)
         assert row["train_r2"] == pytest.approx(single.train_r2, rel=1e-11, abs=1e-11)
     assert best.val_r2 == max(r["val_r2"] for r in table)
+
+
+def test_grid_search_nystrom_linear_o_m2_train_r2_and_param_validation() -> None:
+    seqs, y = _make_synthetic_harpe(n=400, seq_len=10, seed=41)
+    best, table = grid_search_svr(
+        seqs,
+        y,
+        backend="nystrom",
+        encoding="onehot",
+        gammas=(0.1,),
+        alphas=(0.1, 1.0),
+        n_landmarks=120,
+        target_transform="none",
+        val_fraction=0.2,
+        use_gpu=False,
+        random_state=42,
+    )
+    for row in table:
+        single = train_svr(
+            seqs,
+            y,
+            backend="nystrom",
+            encoding="onehot",
+            gamma=row["gamma"],
+            alpha=row["alpha"],
+            n_landmarks=120,
+            target_transform="none",
+            val_fraction=0.2,
+            use_gpu=False,
+            random_state=42,
+        )
+        assert row["train_r2"] == pytest.approx(single.train_r2, rel=1e-9, abs=1e-9)
+        assert row["val_r2"] == pytest.approx(single.val_r2, rel=1e-11, abs=1e-11)
+    assert np.isfinite(best.train_pearson) and np.isfinite(best.train_spearman)
+
+    with pytest.raises(ValueError, match="gamma"):
+        train_svr(seqs, y, backend="nystrom", gamma=-0.1)
+    with pytest.raises(ValueError, match="n_landmarks"):
+        train_svr(seqs, y, backend="nystrom", n_landmarks=0)
+    with pytest.raises(ValueError, match="chunk_size"):
+        train_svr(seqs, y, backend="nystrom", chunk_size=0)
+    with pytest.raises(ValueError, match="C must be"):
+        train_svr(seqs, y, backend="sklearn", C=0.0)

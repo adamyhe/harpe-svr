@@ -398,3 +398,46 @@ def test_gpu_cache_shared_between_predict_and_explain() -> None:
     assert pred_entry[0] is shared[0]
     assert pred_entry[1] is shared[1]
     assert (dev_id, "attr_sv_coef_f64") not in model._gpu_cache
+
+
+def test_explain_and_ism_allow_ambiguous_and_space_validation() -> None:
+    model = _make_model(seq_len=10, encoding="r_treatment", target_transform="log1p", n_sv=60, seed=17)
+    seqs = ["ACGTACGTAC", "ACGTNCGTAC", "TTTTCCCCAA"]
+
+    with pytest.raises(ValueError, match="space must be"):
+        baseline_score(model, space="raw")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="space must be"):
+        model.ism(seqs[:1], space="raw")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="space must be"):
+        model.explain(seqs[:1], space="raw")  # type: ignore[arg-type]
+
+    # ISM with allow_ambiguous=True
+    ism_amb = model.ism(seqs, allow_ambiguous=True)
+    ism_ref = model.ism([seqs[0], seqs[2]])
+    assert ism_amb.shape == (3, 4, 10)
+    assert np.all(np.isnan(ism_amb[1]))
+    np.testing.assert_allclose(ism_amb[0], ism_ref[0], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ism_amb[2], ism_ref[1], rtol=1e-12, atol=1e-12)
+
+    # Uniform explain mode='both' with allow_ambiguous=True
+    imp_amb, hyp_amb = model.explain(seqs, mode="both", allow_ambiguous=True)
+    imp_ref, hyp_ref = model.explain([seqs[0], seqs[2]], mode="both")
+    assert np.all(np.isnan(imp_amb[1])) and np.all(np.isnan(hyp_amb[1]))
+    np.testing.assert_allclose(imp_amb[0], imp_ref[0], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(hyp_amb[2], hyp_ref[1], rtol=1e-12, atol=1e-12)
+
+    # Dinuc shuffle with allow_ambiguous=True
+    shuf_amb = model.explain(seqs, reference="dinuc_shuffle", n_shuffles=4, allow_ambiguous=True)
+    assert np.all(np.isnan(shuf_amb[1]))
+    assert np.all(np.isfinite(shuf_amb[0])) and np.all(np.isfinite(shuf_amb[2]))
+
+    # Paired explain_variants with ambiguous WT or Alt
+    wt = ["ACGTACGTAC", "ACGTACGTAC", "NNNNNNNNNN"]
+    alt = ["TCGTACGTAC", "ACGTNCGTAC", "TTTTCCCCAA"]
+    var_amb = model.explain_variants(wt, alt, allow_ambiguous=True)
+    assert np.all(np.isfinite(var_amb[0]))
+    assert np.all(np.isnan(var_amb[1])) and np.all(np.isnan(var_amb[2]))
+
+    # All-ambiguous batch returns all-NaN cleanly
+    all_bad = model.explain(["NNNNNNNNNN"], allow_ambiguous=True)
+    assert all_bad.shape == (1, 4, 10) and np.all(np.isnan(all_bad))

@@ -122,3 +122,24 @@ def test_save_logo_and_save_ism_dispatch(tmp_path: Path) -> None:
             save_logo(mat, tmp_path / "out_logo.png", sequence=seq)
         with pytest.raises(ImportError, match=r"harpe-svr\[plot\]"):
             save_ism(mat, seq, tmp_path / "out_ism.png")
+
+
+def test_plot_svg_all_positive_tick_collision_and_nan_safety() -> None:
+    seq = "ACGTACGT"
+    pos_only = np.zeros((4, len(seq)), dtype=np.float64)
+    pos_only[0, :] = 1.0
+    svg = render_logo_svg(pos_only, sequence=seq)
+    root = ET.fromstring(svg)
+    # y_min is -0.08 (very close to 0), so its tick label should be suppressed to avoid overlap
+    y_labels = [
+        el.text
+        for el in root.iter()
+        if el.tag.endswith("text") and el.attrib.get("text-anchor") == "end" and el.text
+    ]
+    assert "0" in y_labels
+    assert "-0.08" not in y_labels
+
+    nan_mat = pos_only.copy()
+    nan_mat[:, 2] = np.nan
+    ET.fromstring(render_logo_svg(nan_mat, sequence=seq))
+    ET.fromstring(render_ism_svg(nan_mat, seq))

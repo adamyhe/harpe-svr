@@ -14,6 +14,7 @@ from harpe_svr import (
     encode_uint8,
     extract_tss_window,
     genomic_tss_window,
+    iter_scan_promoters,
     read_tss_bed,
     reverse_complement,
     scan_promoters,
@@ -344,3 +345,120 @@ def test_scan_promoters_composite_strands_weights_and_flexibility() -> None:
     short_res = scan_promoters("ACGT" * 5, models, strand="+")
     assert short_res["tss_positions"].shape == (0,)
     assert short_res["composite"].shape == (0,)
+
+    # Unknown weights / flexibility keys must raise ValueError instead of silently ignoring
+    with pytest.raises(ValueError, match="Unknown model label.*weights"):
+        scan_promoters(dna, models, weights={"TATA": 2.0})
+    with pytest.raises(ValueError, match="Unknown model label.*flexibility"):
+        scan_promoters(dna, models, flexibility={"TATA": 2})
+
+    # Chunked iter_scan_promoters with small chunk_size matches scan_promoters identically
+    full_flex = scan_promoters(
+        dna_shifted, models, flexibility={"tata": 2}, strand="both", dtype=np.float64
+    )
+    chunks = list(
+        iter_scan_promoters(
+            dna_shifted,
+            models,
+            flexibility={"tata": 2},
+            strand="both",
+            dtype=np.float64,
+            chunk_size=7,
+        )
+    )
+    for st in ("+", "-"):
+        st_chunks = [c for c in chunks if c[0] == st]
+        assert len(st_chunks) > 2
+        ch_pos = np.concatenate([c[1] for c in st_chunks])
+        ch_comp = np.concatenate([c[2] for c in st_chunks])
+        np.testing.assert_array_equal(ch_pos, full_flex[st]["tss_positions"])  # type: ignore[index]
+        np.testing.assert_allclose(ch_comp, full_flex[st]["composite"], rtol=0, atol=1e-12)  # type: ignore[index]
+        for label in models:
+            ch_el = np.concatenate([c[3][label] for c in st_chunks])
+            np.testing.assert_allclose(
+                ch_el, full_flex[st]["elements"][label], rtol=0, atol=1e-12  # type: ignore[index]
+            )
+
+
+def test_score_vcf_multimodel_ambiguous_explain_and_tss_indel_anchor(tmp_path: Path) -> None:
+    # Build genome with TATA (-32..-21) and Inr (-4..+6) around '+' TSS=80 and '-' TSS=140
+    # '+' TATA: [48, 60), upstream flank [44, 48) = 'TTAA'
+    # '+' Inr:  [76, 86)
+    # '-' TATA: [161, 173), upstream flank [173, 177) = 'GGCC' (5' upstream on '-' strand)
+    chars = list("C" * 220)
+    chars[44:48] = list("TTAA")
+    chars[48:60] = list("GTATAAAAGGCG")
+    chars[76:86] = list("CCAGTCAGTC")
+    chars[161:173] = list(reverse_complement("GTATAAAAGGCG"))
+    chars[173:177] = list("GGCC")
+    # Put an N inside a second '+' TSS TATA window at TSS=190 -> [158, 170) overlaps; use separate chrom
+    chrom1 = "".join(chars)
+    chrom2 = "C" * 48 + "GTATANAAGGCG" + "C" * 100
+
+    fa_path = tmp_path / "ref.fa"
+    fa_path.write_text(f">chr1\n{chrom1}\n>chr2\n{chrom2}\n", encoding="utf-8")
+    bed_path = tmp_path / "tss.bed"
+    bed_path.write_text(
+        "chr1\t80\t81\tg_plus\t0\t+\n"
+        "chr1\t140\t141\tg_minus\t0\t-\n"
+        "chr2\t80\t81\tg_amb\t0\t+\n",
+        encoding="utf-8",
+    )
+
+    tata = _make_motif_model("tata", "GTATAAAAGGCG", -32, -21)
+    inr = _make_motif_model("inr", "CCAGTCAGTC", -4, 6)
+
+    vcf_path = tmp_path / "vars.vcf"
+    vcf_path.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        # 2-bp deletion inside '+' TATA [52, 55)
+        f"chr1\t53\tdel_p\t{chrom1[52:55]}\t{chrom1[52]}\t.\tPASS\t.\n"
+        # 2-bp deletion inside '-' TATA [165, 168)
+        f"chr1\t166\tdel_m\t{chrom1[165:168]}\t{chrom1[165]}\t.\tPASS\t.\n"
+        # Boundary-spanning deletion overlapping '+' TATA start [47, 50)
+        f"chr1\t48\tbound_del\t{chrom1[47:50]}\t{chrom1[47]}\t.\tPASS\t.\n"
+        # SNV inside '+' Inr
+        f"chr1\t78\tinr_snv\t{chrom1[77]}\tG\t.\tPASS\t.\n"
+        # SNV inside N-containing TATA on chr2
+        f"chr2\t51\tamb_snv\t{chrom2[50]}\tC\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+
+    # Multi-model VCF with explain=True and allow_ambiguous=True (must NOT crash on N!)
+    multi = score_vcf(
+        vcf_path,
+        bed_path,
+        fa_path,
+        {"tata": tata, "inr": inr},
+        explain=True,
+        allow_ambiguous=True,
+        indel_anchor="tss",
+        dtype=np.float64,
+    )
+    assert isinstance(multi, dict)
+    tata_res, tata_attr = multi["tata"]
+    inr_res, inr_attr = multi["inr"]
+    assert isinstance(tata_attr, np.ndarray) and isinstance(inr_attr, np.ndarray)
+    assert len(inr_res) == 1 and inr_res[0].var_id == "inr_snv"
+    assert inr_attr.shape == (1, 4, 10)
+
+    by_id = {r.var_id: (idx, r) for idx, r in enumerate(tata_res)}
+    assert {"del_p", "del_m", "bound_del", "amb_snv"} <= set(by_id.keys())
+
+    # Under indel_anchor='tss', upstream TATA deletion pulls 2 bases from 5' upstream flank
+    # '+' upstream flank [46:48] is 'AA' -> alt_seq starts with 'AA' and preserves 3' end 'GGCG'
+    _, r_dp = by_id["del_p"]
+    assert r_dp.alt_seq == "AAGTATAAGGCG"
+
+    # '-' upstream flank [173:175] is 'GG' -> reverse_complement('GG') == 'CC' at 5' start!
+    _, r_dm = by_id["del_m"]
+    assert r_dm.alt_seq.startswith(reverse_complement(chrom1[173:175]))
+    assert r_dm.alt_seq.endswith(r_dm.wt_seq[-4:])
+
+    # Ambiguous variant on chr2 yields NaN score and NaN attribution without crashing
+    amb_idx, r_amb = by_id["amb_snv"]
+    assert np.isnan(r_amb.wt_score) and np.isnan(r_amb.delta_score)
+    assert np.all(np.isnan(tata_attr[amb_idx]))
+    # Non-ambiguous variants still satisfy exact completeness
+    dp_idx, _ = by_id["del_p"]
+    assert tata_attr[dp_idx].sum() == pytest.approx(r_dp.delta_score, abs=1e-10)

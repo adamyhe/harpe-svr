@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from llvmlite import ir
-from numba import njit, prange, types
+from numba import get_num_threads, njit, prange, types
 from numba.extending import intrinsic
 
 from harpe_svr.encoding import (
@@ -110,13 +110,13 @@ def _score_onehot_small_q_f64(
     dual_coef: np.ndarray,
     exp_lut_h: np.ndarray,
     intercept: float,
+    n_chunks: int,
 ) -> np.ndarray:
     """SV-parallel scorer for small query batches (uses all CPU cores even for n_q=1)."""
     n_q = q_packed.shape[0]
     n_sv = sv_packed.shape[0]
     mask_even = np.uint64(0x5555555555555555)
     one = np.uint64(1)
-    n_chunks = 64
     chunk = (n_sv + n_chunks - 1) // n_chunks
     partials = np.zeros((n_chunks, n_q), dtype=np.float64)
     for t in prange(n_chunks):
@@ -233,13 +233,13 @@ def _score_rtreatment_small_q_f64(
     dual_coef: np.ndarray,
     exp_lut: np.ndarray,
     intercept: float,
+    n_chunks: int,
 ) -> np.ndarray:
     """SV-parallel r_treatment scorer for small query batches."""
     n_q = q_packed.shape[0]
     n_sv = sv_packed.shape[0]
     mask_even = np.uint64(0x5555555555555555)
     one = np.uint64(1)
-    n_chunks = 64
     chunk = (n_sv + n_chunks - 1) // n_chunks
     partials = np.zeros((n_chunks, n_q), dtype=np.float64)
     for t in prange(n_chunks):
@@ -321,13 +321,13 @@ def _score_onehot_multi_small_q_f64(
     dual_coef: np.ndarray,
     exp_lut_h: np.ndarray,
     intercept: float,
+    n_chunks: int,
 ) -> np.ndarray:
     """SV-parallel multi-word onehot scorer for small query batches (L > 32)."""
     n_q, n_words = q_packed.shape
     n_sv = sv_packed.shape[0]
     mask_even = np.uint64(0x5555555555555555)
     one = np.uint64(1)
-    n_chunks = 64
     chunk = (n_sv + n_chunks - 1) // n_chunks
     partials = np.zeros((n_chunks, n_q), dtype=np.float64)
     for t in prange(n_chunks):
@@ -425,13 +425,13 @@ def _score_rtreatment_multi_small_q_f64(
     dual_coef: np.ndarray,
     exp_lut: np.ndarray,
     intercept: float,
+    n_chunks: int,
 ) -> np.ndarray:
     """SV-parallel multi-word r_treatment scorer for small query batches (L > 32)."""
     n_q, n_words = q_packed.shape
     n_sv = sv_packed.shape[0]
     mask_even = np.uint64(0x5555555555555555)
     one = np.uint64(1)
-    n_chunks = 64
     chunk = (n_sv + n_chunks - 1) // n_chunks
     partials = np.zeros((n_chunks, n_q), dtype=np.float64)
     for t in prange(n_chunks):
@@ -595,7 +595,7 @@ def rbf_gram_numba(
 
 
 def predict_numba(
-    query_codes: np.ndarray,
+    query_codes: np.ndarray | None,
     sv_codes: np.ndarray,
     dual_coef: np.ndarray,
     intercept: float,
@@ -607,6 +607,7 @@ def predict_numba(
     sv_packed: np.ndarray | None = None,
     sv_nz: np.ndarray | None = None,
     q_packed: np.ndarray | None = None,
+    seq_len: int | None = None,
 ) -> np.ndarray:
     """Evaluate exact RBF SVR scores with parallel Numba hardware-POPCNT + LUT kernels.
 
@@ -614,7 +615,14 @@ def predict_numba(
     HARPE models where ``sum(|dual_coef|) > 1e7``) at full speed, then casts the output
     to ``dtype``.
     """
-    n_queries, seq_len = query_codes.shape
+    if query_codes is not None:
+        n_queries, eff_seq_len = int(query_codes.shape[0]), int(query_codes.shape[1])
+    elif q_packed is not None:
+        n_queries = int(q_packed.shape[0])
+        eff_seq_len = int(seq_len) if seq_len is not None else int(sv_codes.shape[1])
+    else:
+        raise ValueError("Either query_codes or q_packed must be provided.")
+    seq_len = eff_seq_len
     out_dtype = np.dtype(dtype)
     if n_queries == 0:
         return np.empty((0,), dtype=out_dtype)
@@ -622,9 +630,11 @@ def predict_numba(
     coef_f64 = np.ascontiguousarray(dual_coef, dtype=np.float64)
     n_sv = coef_f64.shape[0]
     _ = sv_nz  # Derived on-the-fly in registers for lower memory bandwidth
+    n_chunks = min(64, max(1, int(get_num_threads()) * 2))
 
     if seq_len <= 32:
         if q_packed is None:
+            assert query_codes is not None
             q_packed = pack_2bit(query_codes)
         if sv_packed is None:
             sv_packed = pack_2bit(sv_codes)
@@ -635,7 +645,7 @@ def predict_numba(
             exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
             if use_sv_parallel:
                 preds = _score_onehot_small_q_f64(
-                    q_packed, sv_packed, coef_f64, exp_lut_h, float(intercept)
+                    q_packed, sv_packed, coef_f64, exp_lut_h, float(intercept), n_chunks
                 )
             else:
                 preds = _score_onehot_packed_f64(
@@ -646,7 +656,7 @@ def predict_numba(
             exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
             if use_sv_parallel:
                 preds = _score_rtreatment_small_q_f64(
-                    q_packed, q_nz, sv_packed, coef_f64, exp_lut, float(intercept)
+                    q_packed, q_nz, sv_packed, coef_f64, exp_lut, float(intercept), n_chunks
                 )
             else:
                 preds = _score_rtreatment_packed_f64(
@@ -655,14 +665,18 @@ def predict_numba(
         else:
             raise ValueError(f"Unsupported encoding: {encoding!r}")
     else:
-        q_m = pack_2bit_multi(query_codes) if q_packed is None else q_packed
+        if q_packed is None:
+            assert query_codes is not None
+            q_m = pack_2bit_multi(query_codes)
+        else:
+            q_m = q_packed
         sv_m = pack_2bit_multi(sv_codes) if sv_packed is None else sv_packed
         use_sv_parallel = n_queries <= 16 and n_sv >= 4096
         if encoding == "onehot":
             exp_lut_h = np.exp(-2.0 * gamma * np.arange(seq_len + 1, dtype=np.float64))
             if use_sv_parallel:
                 preds = _score_onehot_multi_small_q_f64(
-                    q_m, sv_m, coef_f64, exp_lut_h, float(intercept)
+                    q_m, sv_m, coef_f64, exp_lut_h, float(intercept), n_chunks
                 )
             else:
                 preds = _score_onehot_multi_f64(q_m, sv_m, coef_f64, exp_lut_h, float(intercept))
@@ -671,7 +685,7 @@ def predict_numba(
             exp_lut = build_exp_lut(gamma, seq_len, dtype=np.float64)
             if use_sv_parallel:
                 preds = _score_rtreatment_multi_small_q_f64(
-                    q_m, q_nz_m, sv_m, coef_f64, exp_lut, float(intercept)
+                    q_m, q_nz_m, sv_m, coef_f64, exp_lut, float(intercept), n_chunks
                 )
             else:
                 preds = _score_rtreatment_multi_f64(
