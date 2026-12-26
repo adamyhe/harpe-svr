@@ -28,6 +28,18 @@ _BZ2_MAGIC = b"BZh"
 _XZ_MAGIC = b"\xfd7zXZ\x00"
 
 
+def _thread_safe_umask() -> int:
+    """Read process umask without mutating global umask (thread-safe on Linux; 0o022 fallback)."""
+    status_path = Path("/proc/self/status")
+    try:
+        for line in status_path.read_text(encoding="ascii").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except OSError:
+        pass
+    return 0o022
+
+
 def save_model(model: HarpeSVR, path: str | Path, *, include_lut: bool = False) -> Path:
     """Save a :class:`HarpeSVR` instance to a compressed ``.npz`` file atomically."""
     out_path = Path(path)
@@ -58,9 +70,7 @@ def save_model(model: HarpeSVR, path: str | Path, *, include_lut: bool = False) 
     try:
         with os.fdopen(fd, "wb") as fh:
             np.savez_compressed(fh, **arrays)
-        umask = os.umask(0)
-        os.umask(umask)
-        os.chmod(tmp_name, 0o666 & ~umask)
+        os.chmod(tmp_name, 0o666 & ~_thread_safe_umask())
         os.replace(tmp_name, out_path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -74,6 +84,12 @@ def load_npz(path: str | Path) -> HarpeSVR:
     in_path = Path(path)
     with np.load(in_path, allow_pickle=False) as data:
         meta = json.loads(str(data["metadata_json"].item()))
+        fmt_ver = int(meta.get("format_version", 1))
+        if fmt_ver > 1:
+            raise ValueError(
+                f"Unsupported HarpeSVR .npz format_version={fmt_ver} in {in_path} "
+                "(this version of harpe-svr supports format_version <= 1)."
+            )
         model = HarpeSVR(
             sv_codes=data["sv_codes"],
             dual_coef=data["dual_coef"],

@@ -34,15 +34,21 @@ Unified, accelerated Python package and CLI for the **HARPE-derived core promote
 
 ```bash
 # Base install (CPU Numba inference, GEO fetcher, pyfaidx FASTA indexing, sklearn/Nyström training)
-pip install -e .
+pip install harpe-svr
 
-# With CUDA GPU inference, attribution, and GPU training (CuPy + RAPIDS cuML on Linux)
-pip install -e ".[gpu]"
+# With CUDA 12 GPU inference, attribution, and GPU Nyström training (CuPy, Linux/Windows)
+pip install "harpe-svr[gpu]"
+
+# With exact GPU epsilon-SVR training (RAPIDS cuML, Linux/WSL2 CUDA 12)
+pip install "harpe-svr[gpu,cuml]"
 
 # With Matplotlib PNG/PDF plotting (.svg works with zero extra dependencies)
-pip install -e ".[plot]"
+pip install "harpe-svr[plot]"
+```
 
-# Development & test tools (PEP 735 dependency group; requires pip >= 25.1 or uv)
+For local development from source (PEP 735 dependency group; requires `pip >= 25.1` or `uv`):
+
+```bash
 pip install -e . --group dev
 ```
 
@@ -148,9 +154,9 @@ harpe-svr benchmark -m human_dpr_svrb -n 10000 --explain --ism
 
 ## Documentation
 
-- [Architecture & Backends](docs/architecture.md) — 2-bit bitpacking (`L <= 32` & `L > 32` multi-word POPCNT), `onehot` vs `r_treatment` encodings, double-float GPU kernels, $O(1)$ LUTs, streaming `scan`, and pure-Python R RDS conversion.
-- [Sequence Attribution (`explain` & `ism`)](docs/attribution.md) — mathematical derivation of exact DeepLIFT/GkmExplain and single-pass ISM, reference baselines (`uniform`, `dinuc_shuffle`, WT), `log1p` propagation, and `gkmsvm.gkmexplain` comparison.
-- [Benchmarks & Paper Reproduction](docs/benchmarks.md) — CPU/GPU inference throughput, training speed comparisons, and full reproduction of all three Kadonaga lab papers via `scripts/reproduce_papers.py`.
+- [Architecture & Backends](https://github.com/adamyhe/harpe-svr/blob/main/docs/architecture.md) — 2-bit bitpacking (`L <= 32` & `L > 32` multi-word POPCNT), `onehot` vs `r_treatment` encodings, double-float GPU kernels, $O(1)$ LUTs, streaming `scan`, and pure-Python R RDS conversion.
+- [Sequence Attribution (`explain` & `ism`)](https://github.com/adamyhe/harpe-svr/blob/main/docs/attribution.md) — mathematical derivation of exact DeepLIFT/GkmExplain and single-pass ISM, reference baselines (`uniform`, `dinuc_shuffle`, WT), `log1p` propagation, and `gkmsvm.gkmexplain` comparison.
+- [Benchmarks & Paper Reproduction](https://github.com/adamyhe/harpe-svr/blob/main/docs/benchmarks.md) — CPU/GPU inference throughput, training speed comparisons, and full reproduction of all three Kadonaga lab papers via `scripts/reproduce_papers.py`.
 
 ---
 

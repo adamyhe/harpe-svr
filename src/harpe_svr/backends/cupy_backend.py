@@ -1029,13 +1029,19 @@ extern "C" __global__ void harpe_gram_rtreatment_multi_f64(
 }
 """
 
+_COMPILED_MODULES: dict[int, object] = {}
 _COMPILED_KERNELS: dict[tuple[int, str], object] = {}
 
 
 def _get_kernel(name: str):
-    key = (int(cp.cuda.Device().id), name)
+    dev_id = int(cp.cuda.Device().id)
+    key = (dev_id, name)
     if key not in _COMPILED_KERNELS:
-        _COMPILED_KERNELS[key] = cp.RawKernel(_CUDA_SOURCE, name)
+        mod = _COMPILED_MODULES.get(dev_id)
+        if mod is None:
+            mod = cp.RawModule(code=_CUDA_SOURCE)
+            _COMPILED_MODULES[dev_id] = mod
+        _COMPILED_KERNELS[key] = mod.get_function(name)
     return _COMPILED_KERNELS[key]
 
 
@@ -1171,7 +1177,7 @@ def get_gpu_sv_coef_f64(
 
 
 def predict_cupy(
-    query_codes: np.ndarray,
+    query_codes: np.ndarray | None,
     sv_codes: np.ndarray,
     dual_coef: np.ndarray,
     intercept: float,
@@ -1185,6 +1191,7 @@ def predict_cupy(
     q_packed: np.ndarray | None = None,
     gpu_cache: dict | None = None,
     batch_size: int = 262144,
+    seq_len: int | None = None,
 ) -> np.ndarray:
     """Evaluate exact RBF SVR scores on an NVIDIA GPU using CuPy RawKernels.
 
@@ -1200,7 +1207,14 @@ def predict_cupy(
             "CuPy is required for backend='cupy'. Install with `pip install harpe-svr[gpu]`."
         )
 
-    n_queries, seq_len = query_codes.shape
+    if query_codes is not None:
+        n_queries, eff_seq_len = int(query_codes.shape[0]), int(query_codes.shape[1])
+    elif q_packed is not None:
+        n_queries = int(q_packed.shape[0])
+        eff_seq_len = int(seq_len) if seq_len is not None else int(sv_codes.shape[1])
+    else:
+        raise ValueError("Either query_codes or q_packed must be provided.")
+    seq_len = eff_seq_len
     out_dtype = np.dtype(dtype)
     if n_queries == 0:
         return np.empty((0,), dtype=out_dtype)

@@ -153,7 +153,7 @@ def render_logo_svg(
             f'font-size="13" font-weight="600" fill="#1F2937">{html.escape(title)}</text>'
         )
 
-    # Y-axis ticks & zero line
+    # Y-axis ticks & zero line (suppress extreme tick labels that would collide with 0)
     tick_vals = sorted({y_min, 0.0, y_max})
     for tv in tick_vals:
         yp = _y_px(tv)
@@ -163,10 +163,11 @@ def render_logo_svg(
             f'<line x1="{pad_left:.1f}" y1="{yp:.1f}" x2="{pad_left + plot_w:.1f}" '
             f'y2="{yp:.1f}" stroke="{stroke}" stroke-width="{sw}"/>'
         )
-        parts.append(
-            f'<text x="{pad_left - 6:.1f}" y="{yp + 3.5:.1f}" text-anchor="end" '
-            f'font-size="10" fill="#4B5563">{tv:.2g}</text>'
-        )
+        if tv == 0.0 or abs(yp - y_zero) >= 13.0:
+            parts.append(
+                f'<text x="{pad_left - 6:.1f}" y="{yp + 3.5:.1f}" text-anchor="end" '
+                f'font-size="10" fill="#4B5563">{tv:.2g}</text>'
+            )
     parts.append(
         f'<line x1="{pad_left:.1f}" y1="{pad_top:.1f}" x2="{pad_left:.1f}" '
         f'y2="{pad_top + plot_h:.1f}" stroke="#6B7280" stroke-width="1.0"/>'
@@ -399,6 +400,9 @@ def plot_logo(
 
     mat = _normalize_matrix_4xl(scores, "scores")
     seq_len = mat.shape[1]
+    if sequence is not None and len(sequence) != seq_len:
+        raise ValueError(f"sequence length ({len(sequence)}) != scores width ({seq_len}).")
+    clean_mat = np.where(np.isfinite(mat), mat, 0.0)
     created_fig = ax is None
     if created_fig:
         fig, ax = plt.subplots(figsize=(max(5.5, 0.35 * seq_len), 2.4))
@@ -412,10 +416,10 @@ def plot_logo(
         bb = tp.get_extents()
         unit_paths[base] = (tp, bb)
 
-    pos_totals = np.sum(np.maximum(mat, 0.0), axis=0)
-    neg_totals = np.sum(np.minimum(mat, 0.0), axis=0)
+    pos_totals = np.sum(np.maximum(clean_mat, 0.0), axis=0)
+    neg_totals = np.sum(np.minimum(clean_mat, 0.0), axis=0)
     for p in range(seq_len):
-        col = mat[:, p]
+        col = clean_mat[:, p]
         y_pos = 0.0
         for val, base in sorted(
             [(float(col[b]), DNA_BASES[b]) for b in range(4) if col[b] > 0.0],
@@ -452,15 +456,20 @@ def plot_logo(
             ax.add_patch(PathPatch(tp, transform=tf, facecolor=DNA_COLORS[base], edgecolor="none"))
             y_neg += val
 
-    y_max = float(np.max(pos_totals)) if pos_totals.size else 1.0
-    y_min = float(np.min(neg_totals)) if neg_totals.size else -0.2
-    span = max(y_max - y_min, 1e-6)
+    y_max = float(np.max(pos_totals)) if pos_totals.size else 0.0
+    y_min = float(np.min(neg_totals)) if neg_totals.size else 0.0
+    if y_max <= 0.0 and y_min >= 0.0:
+        y_lim_lo, y_lim_hi = -0.2, 1.0
+    else:
+        span = max(y_max - y_min, 1e-9)
+        y_lim_lo = min(0.0, y_min - 0.08 * span)
+        y_lim_hi = max(0.0, y_max + 0.08 * span)
     ax.set_xlim(-0.5, seq_len - 0.5)
-    ax.set_ylim(min(0.0, y_min - 0.08 * span), max(0.0, y_max + 0.08 * span))
+    ax.set_ylim(y_lim_lo, y_lim_hi)
     ax.axhline(0.0, color="#374151", linewidth=0.8)
 
     labels = _position_labels(seq_len, tss_start)
-    if sequence is not None and len(sequence) == seq_len and seq_len <= 60:
+    if sequence is not None and seq_len <= 60:
         labels = [f"{lbl}\n{ch.upper()}" for lbl, ch in zip(labels, sequence)]
     step = max(1, int(np.ceil(seq_len / 24)))
     ticks = list(range(0, seq_len, step))
@@ -503,7 +512,8 @@ def plot_ism(
     else:
         fig = ax.figure
 
-    vmax = float(np.max(np.abs(mat))) if mat.size else 1.0
+    finite = mat[np.isfinite(mat)]
+    vmax = float(np.max(np.abs(finite))) if finite.size > 0 else 1.0
     if vmax <= 0.0:
         vmax = 1.0
     im = ax.imshow(mat, aspect="auto", cmap="RdBu_r", vmin=-vmax, vmax=vmax)

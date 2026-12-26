@@ -24,8 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify release tag matches package version
-        if: github.event_name == 'release'
+      - name: Verify package version consistency
         run: |
           python - <<'EOF'
           import os, pathlib, re, tomllib
@@ -34,16 +33,25 @@ jobs:
           init_text = pathlib.Path("src/harpe_svr/__init__.py").read_text()
           m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
           assert m and m.group(1) == ver, f"__init__.__version__ does not match pyproject.toml ({ver!r})"
-          ref = os.environ["GITHUB_REF_NAME"]
-          tag = ref.lstrip("v")
-          assert ver == tag, f"Release tag {ref!r} != pyproject.toml version {ver!r}"
-          print(f"Verified release tag {ref} == {ver}")
+          if os.environ.get("GITHUB_EVENT_NAME") == "release":
+              ref = os.environ["GITHUB_REF_NAME"]
+              tag = ref.lstrip("v")
+              assert ver == tag, f"Release tag {ref!r} != pyproject.toml version {ver!r}"
+              print(f"Verified release tag {ref} == {ver}")
+          else:
+              print(f"Verified package version consistency: {ver}")
           EOF
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade pip build twine
           python -m build
           twine check dist/*
+      - name: Smoke-test built wheel
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install dist/*.whl
+          /tmp/smoke/bin/harpe-svr --version
+          /tmp/smoke/bin/harpe-svr list
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4
         with:

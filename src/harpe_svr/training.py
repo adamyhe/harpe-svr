@@ -88,7 +88,11 @@ def _select_landmarks(
     if seq_len <= 32:
         _, uniq_idx = np.unique(pack_2bit(codes), return_index=True)
     else:
-        _, uniq_idx = np.unique(pack_2bit_multi(codes), axis=0, return_index=True)
+        packed = pack_2bit_multi(codes)
+        row_view = packed.view(
+            np.dtype((np.void, packed.shape[1] * packed.dtype.itemsize))
+        ).ravel()
+        _, uniq_idx = np.unique(row_view, return_index=True)
 
     n_uniq = uniq_idx.shape[0]
     m = min(n_landmarks, n_uniq)
@@ -129,7 +133,20 @@ def _solve_spd(lhs: np.ndarray, rhs: np.ndarray) -> np.ndarray:
             return cho_solve((c, lower), rhs, check_finite=False)
         except LinAlgError:
             continue
-    return np.linalg.solve(lhs, rhs)
+    mat = lhs.copy()
+    mat[diag, diag] += 1e-1
+    try:
+        return np.linalg.solve(mat, rhs)
+    except np.linalg.LinAlgError:
+        return np.linalg.lstsq(lhs, rhs, rcond=None)[0]
+
+
+def _is_better_val_r2(cand: float | None, current_best: float | None) -> bool:
+    if cand is None or not np.isfinite(cand):
+        return False
+    if current_best is None or not np.isfinite(current_best):
+        return True
+    return cand > current_best
 
 
 def _accumulate_nystrom_system(
@@ -487,6 +504,18 @@ def train_svr(
     """
     if target_transform not in ("none", "log1p"):
         raise ValueError(f"Unsupported target_transform: {target_transform!r}")
+    if gamma < 0.0 or not np.isfinite(gamma):
+        raise ValueError(f"gamma must be finite and >= 0, got {gamma!r}.")
+    if C <= 0.0 or not np.isfinite(C):
+        raise ValueError(f"C must be finite and > 0, got {C!r}.")
+    if epsilon < 0.0 or not np.isfinite(epsilon):
+        raise ValueError(f"epsilon must be finite and >= 0, got {epsilon!r}.")
+    if alpha < 0.0 or not np.isfinite(alpha):
+        raise ValueError(f"alpha must be finite and >= 0, got {alpha!r}.")
+    if n_landmarks < 1:
+        raise ValueError(f"n_landmarks must be >= 1, got {n_landmarks}.")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
     codes, _ = encode_uint8(sequences, allow_ambiguous=False)
     y = np.asarray(targets, dtype=np.float64).ravel()
     if codes.shape[0] != y.shape[0]:
@@ -556,7 +585,7 @@ def train_svr(
         if not cuml_available():
             raise ImportError(
                 "backend='cuml' requires RAPIDS cuML (Linux/WSL2 + NVIDIA GPU). "
-                "Install with `pip install harpe-svr[gpu]`."
+                "Install with `pip install \"harpe-svr[gpu,cuml]\"`."
             )
         from cuml.svm import SVR as CuSVR
 
@@ -687,6 +716,14 @@ def grid_search_svr(
             raise ValueError("Hyperparameter grid is empty.")
         if target_transform not in ("none", "log1p"):
             raise ValueError(f"Unsupported target_transform: {target_transform!r}")
+        if n_landmarks < 1:
+            raise ValueError(f"n_landmarks must be >= 1, got {n_landmarks}.")
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
+        if any(g < 0.0 or not np.isfinite(g) for g in gamma_list):
+            raise ValueError("All gamma values must be finite and >= 0.")
+        if any(a < 0.0 or not np.isfinite(a) for a in alpha_list):
+            raise ValueError("All alpha values must be finite and >= 0.")
         if codes.shape[0] != y.shape[0]:
             raise ValueError(
                 f"Number of sequences ({codes.shape[0]}) != number of targets ({y.shape[0]})."
@@ -705,6 +742,7 @@ def grid_search_svr(
         else:
             fit_y = train_y
 
+        y_train_ss_tot = float(np.sum((train_y - np.mean(train_y)) ** 2))
         eval_backend = "numba" if not use_gpu else "auto"
         for g in gamma_list:
             t_accum0 = time.perf_counter()
@@ -741,8 +779,16 @@ def grid_search_svr(
                 )
                 solve_s = time.perf_counter() - t_solve0
                 fit_s = accum_s + solve_s if idx_a == 0 else solve_s
-                train_pred = model.predict(train_codes, backend=eval_backend, deduplicate=False)
-                train_r2, train_pearson, train_spearman = _eval_metrics(train_y, train_pred)
+                if target_transform == "none":
+                    # Exact O(m^2) training R^2 from cached normal equations without re-scoring N sequences
+                    w = model.dual_coef
+                    ss_res = float(w @ (ata_centered @ w) - 2.0 * np.dot(w, aty) + y_train_ss_tot)
+                    train_r2 = 1.0 - ss_res / y_train_ss_tot if y_train_ss_tot > 0.0 else float("nan")
+                    train_pearson = float("nan")
+                    train_spearman = float("nan")
+                else:
+                    train_pred = model.predict(train_codes, backend=eval_backend, deduplicate=False)
+                    train_r2, train_pearson, train_spearman = _eval_metrics(train_y, train_pred)
                 val_pred = model.predict(val_codes, backend=eval_backend, deduplicate=False)
                 val_r2, val_pearson, val_spearman = _eval_metrics(val_y, val_pred)
                 res = TrainResult(
@@ -778,11 +824,16 @@ def grid_search_svr(
                         "fit_seconds": res.fit_seconds,
                     }
                 )
-                if best is None or (
-                    res.val_r2 is not None and (best.val_r2 is None or res.val_r2 > best.val_r2)
-                ):
+                if best is None or _is_better_val_r2(res.val_r2, best.val_r2):
                     best = res
         assert best is not None
+        if target_transform == "none":
+            best_train_pred = best.model.predict(
+                train_codes, backend=eval_backend, deduplicate=False
+            )
+            best.train_r2, best.train_pearson, best.train_spearman = _eval_metrics(
+                train_y, best_train_pred
+            )
         return best, records
 
     grid = [
@@ -828,7 +879,7 @@ def grid_search_svr(
             "fit_seconds": res.fit_seconds,
         }
         records.append(row)
-        if best is None or (res.val_r2 is not None and (best.val_r2 is None or res.val_r2 > best.val_r2)):
+        if best is None or _is_better_val_r2(res.val_r2, best.val_r2):
             best = res
 
     assert best is not None

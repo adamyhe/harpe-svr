@@ -145,7 +145,7 @@ class HarpeSVR:
         backend: BackendName = "auto",
         dtype: str | np.dtype | type = np.float64,
         allow_ambiguous: bool = False,
-        deduplicate: bool = True,
+        deduplicate: bool | Literal["auto"] = "auto",
         round_digits: int | None = None,
         batch_size: int | None = None,
     ) -> np.ndarray:
@@ -166,8 +166,10 @@ class HarpeSVR:
         allow_ambiguous : bool
             If True, sequences containing non-ACGT bases (e.g., ``N``) return ``NaN``
             instead of raising ``ValueError``.
-        deduplicate : bool
-            If True (default), score unique sequences once and scatter back.
+        deduplicate : bool | "auto"
+            If True, score unique sequences once and scatter back. ``"auto"`` (default)
+            deduplicates on CPU and on large-SV GPU models, while skipping CPU sorting
+            on small-SV GPU calls where direct scoring is faster than ``np.unique``.
         round_digits : int | None
             Optional decimal rounding (the original Kadonaga scripts round to 2).
         batch_size : int | None
@@ -193,7 +195,21 @@ class HarpeSVR:
             packed = pack_2bit(valid_codes)
             valid_scores = self._lut[packed].astype(out_dtype, copy=False)  # type: ignore[index]
         else:
-            if deduplicate and valid_codes.shape[0] > 1:
+            if deduplicate == "auto":
+                probe_backend = self._resolve_backend(backend, n_queries=int(valid_codes.shape[0]))
+                do_dedup = not (
+                    probe_backend == "cupy"
+                    and valid_codes.shape[0] >= 50_000
+                    and self.n_support <= 25_000
+                )
+            elif isinstance(deduplicate, bool):
+                do_dedup = deduplicate
+            else:
+                raise ValueError(
+                    f"deduplicate must be True, False, or 'auto', got {deduplicate!r}."
+                )
+
+            if do_dedup and valid_codes.shape[0] > 1:
                 if self.seq_length <= 32:
                     packed_q = pack_2bit(valid_codes)
                     uniq_packed, first_idx, inv_idx = np.unique(
@@ -265,7 +281,7 @@ class HarpeSVR:
 
     def _predict_core(
         self,
-        codes: np.ndarray,
+        codes: np.ndarray | None,
         backend: str,
         dtype: np.dtype,
         batch_size: int | None,
@@ -290,6 +306,7 @@ class HarpeSVR:
                 dtype=compute_dtype,
                 sv_packed=sv_packed,
                 q_packed=q_packed,
+                seq_len=self.seq_length,
             )
         elif backend == "cupy":
             sv_packed = self._ensure_packed()
@@ -309,6 +326,7 @@ class HarpeSVR:
                 sv_packed=sv_packed,
                 q_packed=q_packed,
                 gpu_cache=self._gpu_cache,
+                seq_len=self.seq_length,
                 **kwargs,
             )
         else:
@@ -324,7 +342,7 @@ class HarpeSVR:
         valid_mask: np.ndarray,
         resolved: str,
         out_dtype: np.dtype,
-        deduplicate: bool,
+        deduplicate: bool | Literal["auto"],
     ) -> np.ndarray:
         """Score a pre-packed ``uint64[M]`` array directly (zero 2D code materialization)."""
         n_total = packed.shape[0]
@@ -335,27 +353,32 @@ class HarpeSVR:
         if valid_packed.shape[0] == 0:
             return np.full(n_total, np.nan, dtype=out_dtype)
 
+        if deduplicate == "auto":
+            # On GPU sliding-window scans, direct evaluation avoids expensive CPU np.unique sorts
+            do_dedup = resolved != "cupy"
+        elif isinstance(deduplicate, bool):
+            do_dedup = deduplicate
+        else:
+            raise ValueError(f"deduplicate must be True, False, or 'auto', got {deduplicate!r}.")
+
         if resolved == "lut":
             valid_scores = self._lut[valid_packed].astype(out_dtype, copy=False)  # type: ignore[index]
-        elif deduplicate and valid_packed.shape[0] > 1:
+        elif do_dedup and valid_packed.shape[0] > 1:
             uniq_packed, first_idx, inv_idx = np.unique(
                 valid_packed, return_index=True, return_inverse=True
             )
             if first_idx.shape[0] < valid_packed.shape[0]:
-                dummy = np.empty((uniq_packed.shape[0], self.seq_length), dtype=np.uint8)
                 uniq_scores = self._predict_core(
-                    dummy, resolved, out_dtype, batch_size=None, q_packed=uniq_packed
+                    None, resolved, out_dtype, batch_size=None, q_packed=uniq_packed
                 )
                 valid_scores = uniq_scores[inv_idx]
             else:
-                dummy = np.empty((valid_packed.shape[0], self.seq_length), dtype=np.uint8)
                 valid_scores = self._predict_core(
-                    dummy, resolved, out_dtype, batch_size=None, q_packed=valid_packed
+                    None, resolved, out_dtype, batch_size=None, q_packed=valid_packed
                 )
         else:
-            dummy = np.empty((valid_packed.shape[0], self.seq_length), dtype=np.uint8)
             valid_scores = self._predict_core(
-                dummy, resolved, out_dtype, batch_size=None, q_packed=valid_packed
+                None, resolved, out_dtype, batch_size=None, q_packed=valid_packed
             )
 
         if all_valid:
@@ -372,7 +395,7 @@ class HarpeSVR:
         strand: Literal["+", "-", "both"] = "+",
         backend: BackendName = "auto",
         dtype: str | np.dtype | type = np.float32,
-        deduplicate: bool = True,
+        deduplicate: bool | Literal["auto"] = "auto",
         chunk_size: int = 500_000,
     ) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
         """Stream sliding-window scores in bounded-memory chunks of ``chunk_size`` windows.
@@ -426,6 +449,7 @@ class HarpeSVR:
                 )
                 all_valid = bool(np.all(valid_m))
                 valid_codes = codes if all_valid else codes[valid_m]
+                eff_dedup = (resolved != "cupy") if deduplicate == "auto" else deduplicate
                 if need_fwd:
                     if valid_codes.shape[0] == 0:
                         sc_f = np.full(codes.shape[0], np.nan, dtype=out_dtype)
@@ -435,7 +459,7 @@ class HarpeSVR:
                             backend=resolved,  # type: ignore[arg-type]
                             dtype=out_dtype,
                             allow_ambiguous=False,
-                            deduplicate=deduplicate,
+                            deduplicate=eff_dedup,
                         )
                         if all_valid:
                             sc_f = valid_sc_f
@@ -452,7 +476,7 @@ class HarpeSVR:
                             backend=resolved,  # type: ignore[arg-type]
                             dtype=out_dtype,
                             allow_ambiguous=False,
-                            deduplicate=deduplicate,
+                            deduplicate=eff_dedup,
                         )
                         if all_valid:
                             sc_r = valid_sc_r
@@ -469,7 +493,7 @@ class HarpeSVR:
         strand: Literal["+", "-", "both"] = "+",
         backend: BackendName = "auto",
         dtype: str | np.dtype | type = np.float32,
-        deduplicate: bool = True,
+        deduplicate: bool | Literal["auto"] = "auto",
         chunk_size: int = 500_000,
     ) -> dict[str, tuple[np.ndarray, np.ndarray]] | tuple[np.ndarray, np.ndarray]:
         """Score sliding windows of length ``self.seq_length`` across a DNA sequence.
@@ -563,9 +587,8 @@ class HarpeSVR:
         for start in range(0, total, chunk_size):
             end = min(start + chunk_size, total)
             idx = np.arange(start, end, dtype=np.uint64)
-            dummy_codes = np.empty((end - start, self.seq_length), dtype=np.uint8)
             lut[start:end] = self._predict_core(
-                dummy_codes, compute_backend, out_dtype, batch_size=None, q_packed=idx
+                None, compute_backend, out_dtype, batch_size=None, q_packed=idx
             )
 
         self._lut = lut
@@ -592,13 +615,20 @@ class HarpeSVR:
         backend: BackendName = "auto",
         space: Literal["output", "linear"] = "output",
         dtype: str | np.dtype | type = np.float64,
+        allow_ambiguous: bool = False,
         batch_size: int | None = None,
     ) -> np.ndarray:
         """Compute exact single-base In-Silico Mutagenesis deltas ``[N, 4, L]`` in one pass."""
         from harpe_svr.explain import ism
 
         return ism(
-            self, sequences, backend=backend, space=space, dtype=dtype, batch_size=batch_size
+            self,
+            sequences,
+            backend=backend,
+            space=space,
+            dtype=dtype,
+            allow_ambiguous=allow_ambiguous,
+            batch_size=batch_size,
         )
 
     def explain(
@@ -613,6 +643,7 @@ class HarpeSVR:
         backend: BackendName = "auto",
         space: Literal["output", "linear"] = "output",
         dtype: str | np.dtype | type = np.float64,
+        allow_ambiguous: bool = False,
         batch_size: int | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Compute exact GkmExplain/DeepLIFT base attributions ``[N, 4, L]`` in one pass.
@@ -650,6 +681,7 @@ class HarpeSVR:
             backend=backend,
             space=space,
             dtype=dtype,
+            allow_ambiguous=allow_ambiguous,
             batch_size=batch_size,
         )
 
@@ -683,6 +715,7 @@ class HarpeSVR:
         backend: BackendName = "auto",
         space: Literal["output", "linear"] = "output",
         dtype: str | np.dtype | type = np.float64,
+        allow_ambiguous: bool = False,
         batch_size: int | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Decompose ``f(alt) - f(wt)`` across mutated positions via exact DeepLIFT."""
@@ -696,6 +729,7 @@ class HarpeSVR:
             backend=backend,
             space=space,
             dtype=dtype,
+            allow_ambiguous=allow_ambiguous,
             batch_size=batch_size,
         )
 

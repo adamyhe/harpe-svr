@@ -693,3 +693,168 @@ def test_cli_genomics_and_plotting(tmp_path: Path) -> None:
         ).exit_code
         != 0
     )
+
+
+def test_io_errors_and_cli_audit_upgrades(tmp_path: Path) -> None:
+    import json
+
+    import pytest
+
+    from harpe_svr import HarpeSVR, encode_uint8, load_model, load_npz
+
+    # 1. load_model raises FileNotFoundError (not KeyError) for nonexistent file paths
+    with pytest.raises(FileNotFoundError, match="Model file not found"):
+        load_model(tmp_path / "missing.npz")
+    with pytest.raises(FileNotFoundError, match="Model file not found"):
+        load_model("./does_not_exist.npz")
+    with pytest.raises(KeyError, match="Unknown model"):
+        load_model("not_a_real_model_alias")
+
+    # 2. load_npz rejects future format_version
+    future_npz = tmp_path / "future.npz"
+    np.savez_compressed(
+        future_npz,
+        sv_codes=np.zeros((1, 4), dtype=np.uint8),
+        dual_coef=np.ones(1, dtype=np.float64),
+        metadata_json=np.array(
+            json.dumps(
+                {
+                    "format_version": 99,
+                    "encoding": "onehot",
+                    "seq_length": 4,
+                    "intercept": 0.0,
+                    "gamma": 0.1,
+                }
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="format_version=99"):
+        load_npz(future_npz)
+
+    # 3. CLI multi-model variants --vcf with --lut, --explain-mode both, --indel-anchor tss,
+    #    and default allow_ambiguous=True on N-containing promoter windows
+    tata_codes, _ = encode_uint8(["GTATAAAAGGCG"], expected_length=12)
+    inr_codes, _ = encode_uint8(["CCAGTCAGTC"], expected_length=10)
+    tata_path = tmp_path / "tata.npz"
+    inr_path = tmp_path / "inr.npz"
+    HarpeSVR(
+        name="tata_m",
+        encoding="onehot",
+        seq_length=12,
+        gamma=0.25,
+        intercept=0.0,
+        sv_codes=tata_codes,
+        dual_coef=np.array([2.0], dtype=np.float64),
+        tss_start=-32,
+        tss_end=-21,
+    ).save(tata_path)
+    HarpeSVR(
+        name="inr_m",
+        encoding="onehot",
+        seq_length=10,
+        gamma=0.25,
+        intercept=0.0,
+        sv_codes=inr_codes,
+        dual_coef=np.array([2.0], dtype=np.float64),
+        tss_start=-4,
+        tss_end=6,
+    ).save(inr_path)
+
+    buf = list("C" * 160)
+    buf[48:60] = list("GTATAAAAGGCG")
+    buf[76:86] = list("CCAGTCAGTC")
+    chrom1 = "".join(buf)
+    chrom2 = "C" * 48 + "GTATANAAGGCG" + "C" * 100
+    fa_path = tmp_path / "ref.fa"
+    fa_path.write_text(f">chr1\n{chrom1}\n>chr2\n{chrom2}\n", encoding="utf-8")
+    bed_path = tmp_path / "tss.bed"
+    bed_path.write_text(
+        "chr1\t80\t81\tg1\t0\t+\nchr2\t80\t81\tg_amb\t0\t+\nchr1\t5\t6\tg_oob\t0\t+\n",
+        encoding="utf-8",
+    )
+    vcf_path = tmp_path / "vars.vcf"
+    vcf_path.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        f"chr1\t51\tv_tata\t{chrom1[50]}\tC\t.\tPASS\t.\n"
+        f"chr1\t78\tv_inr\t{chrom1[77]}\tG\t.\tPASS\t.\n"
+        f"chr2\t51\tv_amb\t{chrom2[50]}\tC\t.\tPASS\t.\n",
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    # promoters --bed defaults allow_ambiguous=True (handles g_amb and g_oob cleanly)
+    r_bed = runner.invoke(
+        main,
+        ["promoters", "--bed", str(bed_path), "--fasta", str(fa_path), "-m", str(tata_path)],
+    )
+    assert r_bed.exit_code == 0, r_bed.output
+    assert "NaN" in r_bed.output
+
+    # Duplicate -m rejected cleanly
+    r_dup = runner.invoke(
+        main,
+        [
+            "promoters",
+            "--bed",
+            str(bed_path),
+            "--fasta",
+            str(fa_path),
+            "-m",
+            str(tata_path),
+            "-m",
+            str(tata_path),
+        ],
+    )
+    assert r_dup.exit_code != 0 and "Duplicate" in r_dup.output
+
+    # Multi-model variants --vcf with --explain-mode both + --indel-anchor tss + N-window
+    multi_npz = tmp_path / "multi_attr.npz"
+    r_mvcf = runner.invoke(
+        main,
+        [
+            "variants",
+            "-m",
+            str(tata_path),
+            "-m",
+            str(inr_path),
+            "--vcf",
+            str(vcf_path),
+            "--bed",
+            str(bed_path),
+            "--fasta",
+            str(fa_path),
+            "--indel-anchor",
+            "tss",
+            "--explain-mode",
+            "both",
+            "--explain-out",
+            str(multi_npz),
+        ],
+    )
+    assert r_mvcf.exit_code == 0, r_mvcf.output
+    mv_lines = r_mvcf.output.strip().splitlines()
+    assert mv_lines[0].startswith("model\tchrom\tpos\t")
+    assert len(mv_lines) == 4  # header + v_tata + v_amb + v_inr
+    loaded_m = np.load(multi_npz)
+    assert f"{tata_path}__importance" in loaded_m
+    assert f"{inr_path}__hypothetical" in loaded_m
+
+    # explain & ism with --allow-ambiguous and --batch-size
+    amb_tsv = tmp_path / "amb.tsv"
+    amb_tsv.write_text("sequence\nCCAGTCAGTC\nCCAGNCAGTC\n", encoding="utf-8")
+    r_exp = runner.invoke(
+        main,
+        ["explain", "-m", str(inr_path), "-i", str(amb_tsv), "--allow-ambiguous", "--batch-size", "1"],
+    )
+    assert r_exp.exit_code == 0, r_exp.output
+    r_ism = runner.invoke(
+        main,
+        ["ism", "-m", str(inr_path), "-i", str(amb_tsv), "--allow-ambiguous", "--batch-size", "1"],
+    )
+    assert r_ism.exit_code == 0, r_ism.output
+
+    # Ragged TSV produces clean ClickException
+    rag_tsv = tmp_path / "ragged.tsv"
+    rag_tsv.write_text("id\tsequence\ns1\n", encoding="utf-8")
+    r_rag = runner.invoke(main, ["ism", "-m", str(inr_path), "-i", str(rag_tsv)])
+    assert r_rag.exit_code != 0 and "column" in r_rag.output.lower()

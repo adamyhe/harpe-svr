@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import numpy as np
 from numba import njit as _njit
+from numba import prange as _prange
 
 from harpe_svr.registry import EncodingType
 
@@ -331,6 +332,25 @@ def pack_nonzero_mask_multi(packed: np.ndarray, encoding: EncodingType) -> np.nd
     return nz
 
 
+@_njit(parallel=True, cache=True)
+def _encode_onehot_numba(codes: np.ndarray, out: np.ndarray) -> None:
+    n, length = codes.shape
+    for i in _prange(n):
+        for p in range(length):
+            out[i, 4 * p + codes[i, p]] = 1.0
+
+
+@_njit(parallel=True, cache=True)
+def _encode_rtreatment_numba(codes: np.ndarray, out: np.ndarray) -> None:
+    n, length = codes.shape
+    for i in _prange(n):
+        out[i, codes[i, 0]] = 1.0
+        for p in range(1, length):
+            b = codes[i, p]
+            if b > 0:
+                out[i, 4 + 3 * (p - 1) + (b - 1)] = 1.0
+
+
 def encode_features(
     codes: np.ndarray,
     encoding: EncodingType = "onehot",
@@ -344,24 +364,18 @@ def encode_features(
       and ``VpC, VpG, VpT`` (reference level ``A``) for positions ``p = 1 .. L-1``
       (matching R's ``e1071::svm`` formula ``model.matrix`` in ``GSE139635`` / ``GSE225570``).
     """
-    n, length = codes.shape
-    codes_i = np.asarray(codes, dtype=np.intp)
+    codes_u8 = np.ascontiguousarray(codes, dtype=np.uint8)
+    n, length = codes_u8.shape
+    out_dtype = np.dtype(dtype)
     if encoding == "onehot":
-        out = np.zeros((n, 4 * length), dtype=dtype)
-        rows = np.arange(n)
-        for pos in range(length):
-            out[rows, 4 * pos + codes_i[:, pos]] = 1.0
+        out = np.zeros((n, 4 * length), dtype=out_dtype)
+        if n > 0 and length > 0:
+            _encode_onehot_numba(codes_u8, out)
         return out
     if encoding == "r_treatment":
-        out = np.zeros((n, 3 * length + 1), dtype=dtype)
-        rows = np.arange(n)
-        # Position 0: 4 columns (A, C, G, T)
-        out[rows, codes_i[:, 0]] = 1.0
-        # Positions 1..L-1: 3 columns (C, G, T); A is all-zeros
-        for pos in range(1, length):
-            base = codes_i[:, pos]
-            nz = base > 0
-            out[rows[nz], 4 + 3 * (pos - 1) + (base[nz] - 1)] = 1.0
+        out = np.zeros((n, 3 * length + 1), dtype=out_dtype)
+        if n > 0 and length > 0:
+            _encode_rtreatment_numba(codes_u8, out)
         return out
     raise ValueError(f"Unsupported encoding: {encoding!r}")
 

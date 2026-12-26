@@ -73,6 +73,18 @@ def download_all(
     return paths
 
 
+_MODEL_FILE_SUFFIXES = (".npz", ".rds", ".model", ".model.gz", ".svr", ".joblib", ".pkl")
+
+
+def _looks_like_path(name_or_path: str | Path) -> bool:
+    if isinstance(name_or_path, Path):
+        return True
+    s = str(name_or_path)
+    if os.sep in s or "/" in s or "\\" in s:
+        return True
+    return s.lower().endswith(_MODEL_FILE_SUFFIXES)
+
+
 def load_model(
     name_or_path: str | Path,
     *,
@@ -91,6 +103,9 @@ def load_model(
         if suffix in (".svr", ".joblib", ".pkl"):
             return from_sklearn_joblib(path)
         return load_npz(path)
+
+    if _looks_like_path(name_or_path):
+        raise FileNotFoundError(f"Model file not found: {path}")
 
     canonical = resolve_model_name(str(name_or_path))
     base_dir = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()

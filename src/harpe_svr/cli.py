@@ -17,7 +17,7 @@ import numpy as np
 
 from harpe_svr.backends import cupy_available
 from harpe_svr.encoding import encode_uint8
-from harpe_svr.genomics import scan_promoters, score_tss_bed, score_vcf
+from harpe_svr.genomics import iter_scan_promoters, score_tss_bed, score_vcf
 from harpe_svr.hub import default_cache_dir, download_all, ensure_model, load_model
 from harpe_svr.io import from_r_e1071, from_sklearn_joblib, save_model
 from harpe_svr.model import HarpeSVR, score_promoters
@@ -137,6 +137,27 @@ def _extract_seq_ids(header: list[str], rows: list[list[str]], col_idx: int) -> 
             id_idx = header.index(candidate)
             return [row[id_idx].strip() if id_idx < len(row) else str(i) for i, row in enumerate(rows)], True
     return [str(i) for i in range(len(rows))], False
+
+
+def _extract_col(rows: list[list[str]], col_idx: int, col_name: str, *, upper: bool = False) -> list[str]:
+    vals: list[str] = []
+    for row_num, row in enumerate(rows, start=1):
+        if col_idx >= len(row):
+            raise click.ClickException(
+                f"Row {row_num} has only {len(row)} column(s); expected column {col_name!r} at index {col_idx}."
+            )
+        val = row[col_idx].strip()
+        vals.append(val.upper() if upper else val)
+    return vals
+
+
+def _load_model_map(model_refs: tuple[str, ...], cache_dir: Path | None) -> dict[str, HarpeSVR]:
+    models: dict[str, HarpeSVR] = {}
+    for ref in model_refs:
+        if ref in models:
+            raise click.ClickException(f"Duplicate -m/--model argument: {ref!r}.")
+        models[ref] = load_model(ref, cache_dir=cache_dir)
+    return models
 
 
 def _stream_table_chunks(
@@ -364,6 +385,8 @@ def cmd_download(models: tuple[str, ...], all_models: bool, cache_dir: Path | No
 )
 @click.option("--archive-member", type=str, default=None, help="Member name inside a .tar.gz archive.")
 @click.option("--name", type=str, default=None, help="Optional model name metadata.")
+@click.option("--tss-start", type=int, default=None, help="Optional 1-based TSS-relative window start.")
+@click.option("--tss-end", type=int, default=None, help="Optional 1-based TSS-relative window end.")
 @click.option("--build-lut", is_flag=True, help="Precompute and embed exhaustive 4^L LUT (L <= 12).")
 def cmd_convert(
     source: Path,
@@ -371,9 +394,13 @@ def cmd_convert(
     fmt: str,
     archive_member: str | None,
     name: str | None,
+    tss_start: int | None,
+    tss_end: int | None,
     build_lut: bool,
 ) -> None:
     """Convert an R e1071 (.model.gz/.rds) or scikit-learn (.SVR/.joblib) model to compact .npz."""
+    if (tss_start is None) != (tss_end is None):
+        raise click.ClickException("Specify both --tss-start and --tss-end together.")
     if fmt == "auto":
         lower = source.name.lower()
         if lower.endswith((".model.gz", ".rds", ".model")):
@@ -389,6 +416,10 @@ def cmd_convert(
                 f"{source} is a tar archive; pass --archive-member to select the .SVR model inside."
             )
         model = from_sklearn_joblib(source, archive_member=archive_member, name=name)
+
+    if tss_start is not None and tss_end is not None:
+        model.tss_start = tss_start
+        model.tss_end = tss_end
 
     if build_lut:
         click.echo(f"Building exhaustive 4^{model.seq_length} lookup table...")
@@ -537,7 +568,11 @@ def cmd_score(
 @click.option("--backend", type=click.Choice(["auto", "numba", "cupy", "lut"]), default="auto")
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64")
 @click.option("--lut", "use_lut", is_flag=True, help="Auto-build LUT for any model with L <= 12.")
-@click.option("--allow-ambiguous", is_flag=True)
+@click.option(
+    "--allow-ambiguous/--no-allow-ambiguous",
+    default=None,
+    help="Return NaN for non-ACGT/out-of-bounds windows (defaults to True for --bed mode, False for -i).",
+)
 @click.option("--round", "round_digits", type=int, default=None, help="Round scores to N decimals.")
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
 def cmd_promoters(
@@ -552,7 +587,7 @@ def cmd_promoters(
     backend: str,
     dtype: str,
     use_lut: bool,
-    allow_ambiguous: bool,
+    allow_ambiguous: bool | None,
     round_digits: int | None,
     cache_dir: Path | None,
 ) -> None:
@@ -569,7 +604,8 @@ def cmd_promoters(
                 "Provide either (-i/--input and --tss-offset) or (--bed and --fasta)."
             )
 
-    models = {ref: load_model(ref, cache_dir=cache_dir) for ref in model_refs}
+    eff_allow_ambiguous = use_bed_mode if allow_ambiguous is None else allow_ambiguous
+    models = _load_model_map(model_refs, cache_dir=cache_dir)
     if use_lut:
         for m in models.values():
             if m.seq_length <= 12 and not m.has_lut:
@@ -583,7 +619,7 @@ def cmd_promoters(
             models,
             backend=backend,  # type: ignore[arg-type]
             dtype=dtype,
-            allow_ambiguous=allow_ambiguous,
+            allow_ambiguous=eff_allow_ambiguous,
             round_digits=round_digits,
         )
         header = ["chrom", "start", "end", "name", "score", "strand"]
@@ -594,14 +630,14 @@ def cmd_promoters(
     else:
         assert input_path is not None and tss_offset is not None
         header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
-        seqs = [row[col_idx].strip() for row in rows]
+        seqs = _extract_col(rows, col_idx, seq_col)
         scored = score_promoters(
             seqs,
             tss_offset=tss_offset,
             models=models,
             backend=backend,  # type: ignore[arg-type]
             dtype=dtype,
-            allow_ambiguous=allow_ambiguous,
+            allow_ambiguous=eff_allow_ambiguous,
             round_digits=round_digits,
         )
 
@@ -691,19 +727,17 @@ def cmd_scan(
     eff_backend = "lut" if use_lut and backend == "auto" else backend
     seq_len = model.seq_length
 
-    def _emit_row(writer: csv.writer, seq_id: str, pos: int, st: str, sc: float) -> None:
+    def _format_row(seq_id: str, pos: int, st: str, sc: float) -> str:
         if out_format == "tsv":
-            writer.writerow([seq_id, pos, pos + seq_len, st, f"{sc:.6f}"])
-        elif out_format == "bed":
-            writer.writerow([seq_id, pos, pos + seq_len, model.name, f"{sc:.6f}", st])
-        else:
-            writer.writerow([seq_id, pos, pos + seq_len, f"{sc:.6f}"])
+            return f"{seq_id}\t{pos}\t{pos + seq_len}\t{st}\t{sc:.6f}"
+        if out_format == "bed":
+            return f"{seq_id}\t{pos}\t{pos + seq_len}\t{model.name}\t{sc:.6f}\t{st}"
+        return f"{seq_id}\t{pos}\t{pos + seq_len}\t{sc:.6f}"
 
     out_fh, close_out = _open_output(output_path)
     try:
-        writer = csv.writer(out_fh, delimiter="\t")
         if out_format == "tsv":
-            writer.writerow(["seq_id", "start", "end", "strand", "SVR_score"])
+            out_fh.write("seq_id\tstart\tend\tstrand\tSVR_score\n")
         for seq_id, seq in _iter_fasta(fasta_path):
             heap: list[tuple[float, int, str]] = []
             for st, positions, scores in model.iter_scan(
@@ -722,8 +756,23 @@ def cmd_scan(
                 kept_pos = positions[keep]
                 kept_sc = scores[keep]
                 if top_k is None:
-                    for pos, sc in zip(kept_pos.tolist(), kept_sc.tolist()):
-                        _emit_row(writer, seq_id, pos, st, sc)
+                    if out_format == "tsv":
+                        lines = [
+                            f"{seq_id}\t{pos}\t{pos + seq_len}\t{st}\t{sc:.6f}"
+                            for pos, sc in zip(kept_pos.tolist(), kept_sc.tolist())
+                        ]
+                    elif out_format == "bed":
+                        m_name = model.name
+                        lines = [
+                            f"{seq_id}\t{pos}\t{pos + seq_len}\t{m_name}\t{sc:.6f}\t{st}"
+                            for pos, sc in zip(kept_pos.tolist(), kept_sc.tolist())
+                        ]
+                    else:
+                        lines = [
+                            f"{seq_id}\t{pos}\t{pos + seq_len}\t{sc:.6f}"
+                            for pos, sc in zip(kept_pos.tolist(), kept_sc.tolist())
+                        ]
+                    out_fh.write("\n".join(lines) + "\n")
                 else:
                     if kept_sc.shape[0] > top_k:
                         top_idx = np.argpartition(kept_sc, -top_k)[-top_k:]
@@ -736,8 +785,11 @@ def cmd_scan(
                         elif item[0] > heap[0][0]:
                             heapq.heapreplace(heap, item)
             if top_k is not None and heap:
-                for sc, pos, st in sorted(heap, key=lambda x: (-x[0], x[1], x[2])):
-                    _emit_row(writer, seq_id, pos, st, sc)
+                lines = [
+                    _format_row(seq_id, pos, st, sc)
+                    for sc, pos, st in sorted(heap, key=lambda x: (-x[0], x[1], x[2]))
+                ]
+                out_fh.write("\n".join(lines) + "\n")
     finally:
         if close_out:
             out_fh.close()
@@ -834,7 +886,7 @@ def cmd_scan_promoters(
     if top_k is not None and top_k <= 0:
         raise click.ClickException("--top-k must be a positive integer.")
 
-    models = {ref: load_model(ref, cache_dir=cache_dir) for ref in model_refs}
+    models = _load_model_map(model_refs, cache_dir=cache_dir)
     for label, m in models.items():
         if m.tss_start is None or m.tss_end is None:
             raise click.ClickException(
@@ -855,10 +907,10 @@ def cmd_scan_promoters(
     model_labels = list(models.keys())
     out_fh, close_out = _open_output(output_path)
     try:
-        writer = csv.writer(out_fh, delimiter="\t")
-        writer.writerow(["seq_id", "tss_pos", "strand", "composite_score"] + model_labels)
+        out_fh.write("\t".join(["seq_id", "tss_pos", "strand", "composite_score"] + model_labels) + "\n")
         for seq_id, seq in _iter_fasta(fasta_path):
-            res = scan_promoters(
+            heap: list[tuple[float, int, str, list[float]]] = []
+            for st, positions, composite, elements in iter_scan_promoters(
                 seq,
                 models,
                 weights=weights or None,  # type: ignore[arg-type]
@@ -868,21 +920,7 @@ def cmd_scan_promoters(
                 backend=backend,  # type: ignore[arg-type]
                 dtype=dtype,
                 chunk_size=chunk_size,
-            )
-            strand_results: list[tuple[str, dict[str, object]]] = (
-                [("+", res["+"]), ("-", res["-"])]  # type: ignore[list-item]
-                if strand == "both"
-                else [(strand, res)]
-            )
-
-            heap: list[tuple[float, int, str, list[float]]] = []
-            for st, st_res in strand_results:
-                positions = st_res["tss_positions"]
-                composite = st_res["composite"]
-                elements = st_res["elements"]
-                assert isinstance(positions, np.ndarray)
-                assert isinstance(composite, np.ndarray)
-                assert isinstance(elements, dict)
+            ):
                 keep = np.isfinite(composite)
                 if min_score is not None:
                     keep &= composite >= min_score
@@ -890,11 +928,15 @@ def cmd_scan_promoters(
                     continue
                 kept_idx = np.flatnonzero(keep)
                 if top_k is None:
-                    for i in kept_idx.tolist():
-                        row_vals = [f"{float(elements[k][i]):.6f}" for k in model_labels]
-                        writer.writerow(
-                            [seq_id, int(positions[i]), st, f"{float(composite[i]):.6f}"] + row_vals
-                        )
+                    pos_list = positions[kept_idx].tolist()
+                    comp_list = composite[kept_idx].tolist()
+                    elem_lists = [elements[k][kept_idx].tolist() for k in model_labels]
+                    lines = [
+                        f"{seq_id}\t{pos}\t{st}\t{comp:.6f}\t"
+                        + "\t".join(f"{ev:.6f}" for ev in row_evs)
+                        for pos, comp, row_evs in zip(pos_list, comp_list, zip(*elem_lists))
+                    ]
+                    out_fh.write("\n".join(lines) + "\n")
                 else:
                     kept_comp = composite[kept_idx]
                     if kept_comp.shape[0] > top_k:
@@ -909,20 +951,28 @@ def cmd_scan_promoters(
                             heapq.heapreplace(heap, item)
 
             if top_k is not None and heap:
-                for comp_sc, pos, st, elem_vals in sorted(
-                    heap, key=lambda x: (-x[0], x[1], x[2])
-                ):
-                    writer.writerow(
-                        [seq_id, pos, st, f"{comp_sc:.6f}"]
-                        + [f"{v:.6f}" for v in elem_vals]
+                lines = [
+                    f"{seq_id}\t{pos}\t{st}\t{comp_sc:.6f}\t"
+                    + "\t".join(f"{v:.6f}" for v in elem_vals)
+                    for comp_sc, pos, st, elem_vals in sorted(
+                        heap, key=lambda x: (-x[0], x[1], x[2])
                     )
+                ]
+                out_fh.write("\n".join(lines) + "\n")
     finally:
         if close_out:
             out_fh.close()
 
 
 @main.command("variants")
-@click.option("-m", "--model", "model_ref", required=True, help="Official model name/alias or path.")
+@click.option(
+    "-m",
+    "--model",
+    "model_refs",
+    multiple=True,
+    required=True,
+    help="Official model name/alias or path (repeat -m in --vcf mode to score multiple elements).",
+)
 @click.option(
     "-i",
     "--input",
@@ -962,6 +1012,13 @@ def cmd_scan_promoters(
     help="Skip verifying VCF REF alleles against the reference FASTA (VCF mode).",
 )
 @click.option(
+    "--indel-anchor",
+    type=click.Choice(["window_5p", "tss"]),
+    default="window_5p",
+    show_default=True,
+    help="How indel-shifted element windows are anchored in VCF mode.",
+)
+@click.option(
     "-o",
     "--output",
     "output_path",
@@ -981,7 +1038,12 @@ def cmd_scan_promoters(
 @click.option("--no-header", is_flag=True, help="Input file has no header (alt-only with --wt, or wt\\talt).")
 @click.option("--backend", type=click.Choice(["auto", "numba", "cupy", "lut"]), default="auto")
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64", show_default=True)
-@click.option("--allow-ambiguous", is_flag=True, help="Return NaN for variants containing non-ACGT bases.")
+@click.option("--lut", "use_lut", is_flag=True, help="Auto-build LUT for any model with L <= 12.")
+@click.option(
+    "--allow-ambiguous/--no-allow-ambiguous",
+    default=None,
+    help="Return NaN for non-ACGT/out-of-bounds variants (defaults to True in --vcf mode, False for -i).",
+)
 @click.option("--round", "round_digits", type=int, default=None, help="Round scores to N decimals.")
 @click.option(
     "--explain-out",
@@ -989,15 +1051,23 @@ def cmd_scan_promoters(
     default=None,
     help="Optional .npz path to save exact WT-vs-Alt DeepLIFT attributions [N, 4, L].",
 )
+@click.option(
+    "--explain-mode",
+    type=click.Choice(["importance", "hypothetical", "both"]),
+    default="importance",
+    show_default=True,
+    help="Attribution mode saved to --explain-out.",
+)
 @click.option("--space", type=click.Choice(["output", "linear"]), default="output", show_default=True)
 @click.option("--cache-dir", type=click.Path(path_type=Path), default=None)
 def cmd_variants(
-    model_ref: str,
+    model_refs: tuple[str, ...],
     input_path: Path | None,
     vcf_path: Path | None,
     bed_path: Path | None,
     fasta_path: Path | None,
     no_check_ref: bool,
+    indel_anchor: str,
     output_path: Path | None,
     wt_seq: str | None,
     wt_col: str,
@@ -1005,9 +1075,11 @@ def cmd_variants(
     no_header: bool,
     backend: str,
     dtype: str,
-    allow_ambiguous: bool,
+    use_lut: bool,
+    allow_ambiguous: bool | None,
     round_digits: int | None,
     explain_out: Path | None,
+    explain_mode: str,
     space: str,
     cache_dir: Path | None,
 ) -> None:
@@ -1018,34 +1090,142 @@ def cmd_variants(
             raise click.ClickException("VCF mode requires all of --vcf, --bed, and --fasta.")
         if input_path is not None:
             raise click.ClickException("Cannot combine --vcf/--bed/--fasta with -i/--input.")
-    elif input_path is None:
-        raise click.ClickException(
-            "Provide either -i/--input or (--vcf, --bed, and --fasta)."
-        )
+    else:
+        if input_path is None:
+            raise click.ClickException(
+                "Provide either -i/--input or (--vcf, --bed, and --fasta)."
+            )
+        if len(model_refs) > 1:
+            raise click.ClickException(
+                "Multiple -m/--model flags are supported only in genomic --vcf mode."
+            )
 
-    model = load_model(model_ref, cache_dir=cache_dir)
+    eff_allow_ambiguous = use_vcf_mode if allow_ambiguous is None else allow_ambiguous
+    models = _load_model_map(model_refs, cache_dir=cache_dir)
+    if use_lut:
+        for m in models.values():
+            if m.seq_length <= 12 and not m.has_lut:
+                m.build_lut(dtype=dtype)
+    eff_backend = "lut" if (use_lut and backend == "auto" and all(m.has_lut for m in models.values())) else backend
 
     if use_vcf_mode:
         assert vcf_path is not None and bed_path is not None and fasta_path is not None
+        multi_model = len(models) > 1
+        if multi_model:
+            vcf_out = score_vcf(
+                vcf_path,
+                bed_path,
+                fasta_path,
+                models,
+                backend=eff_backend,  # type: ignore[arg-type]
+                dtype=dtype,
+                explain=explain_out is not None,
+                explain_mode=explain_mode,  # type: ignore[arg-type]
+                space=space,  # type: ignore[arg-type]
+                allow_ambiguous=eff_allow_ambiguous,
+                round_digits=round_digits,
+                check_ref=not no_check_ref,
+                indel_anchor=indel_anchor,  # type: ignore[arg-type]
+            )
+            assert isinstance(vcf_out, dict)
+            if explain_out is not None:
+                explain_out.parent.mkdir(parents=True, exist_ok=True)
+                npz_payload: dict[str, np.ndarray] = {}
+                for label, (m_res, m_attr) in vcf_out.items():
+                    if explain_mode == "both":
+                        assert isinstance(m_attr, tuple)
+                        npz_payload[f"{label}__importance"] = m_attr[0]
+                        npz_payload[f"{label}__hypothetical"] = m_attr[1]
+                    else:
+                        assert isinstance(m_attr, np.ndarray)
+                        npz_payload[f"{label}__attributions"] = m_attr
+                    npz_payload[f"{label}__var_id"] = np.asarray([r.var_id for r in m_res])
+                    npz_payload[f"{label}__delta_scores"] = np.asarray(
+                        [r.delta_score for r in m_res], dtype=np.float64
+                    )
+                np.savez_compressed(explain_out, **npz_payload)
+
+            out_fh, close_out = _open_output(output_path)
+            try:
+                writer = csv.writer(out_fh, delimiter="\t")
+                writer.writerow(
+                    [
+                        "model",
+                        "chrom",
+                        "pos",
+                        "var_id",
+                        "ref",
+                        "alt",
+                        "tss_name",
+                        "tss_pos",
+                        "strand",
+                        "rel_pos",
+                        "wt_seq",
+                        "alt_seq",
+                        "wt_score",
+                        "alt_score",
+                        "delta_score",
+                    ]
+                )
+                for label, (m_res, _) in vcf_out.items():
+                    for r in m_res:
+                        vals = [
+                            "NaN"
+                            if np.isnan(v)
+                            else (f"{v:.{round_digits}f}" if round_digits is not None else f"{v:.6f}")
+                            for v in (r.wt_score, r.alt_score, r.delta_score)
+                        ]
+                        writer.writerow(
+                            [
+                                label,
+                                r.chrom,
+                                r.pos,
+                                r.var_id,
+                                r.ref,
+                                r.alt,
+                                r.tss_name,
+                                r.tss_pos,
+                                r.strand,
+                                r.rel_pos,
+                                r.wt_seq,
+                                r.alt_seq,
+                            ]
+                            + vals
+                        )
+            finally:
+                if close_out:
+                    out_fh.close()
+            return
+
+        model = next(iter(models.values()))
         results, attr = score_vcf(
             vcf_path,
             bed_path,
             fasta_path,
             model,
-            backend=backend,  # type: ignore[arg-type]
+            backend=eff_backend,  # type: ignore[arg-type]
             dtype=dtype,
             explain=explain_out is not None,
+            explain_mode=explain_mode,  # type: ignore[arg-type]
             space=space,  # type: ignore[arg-type]
-            allow_ambiguous=allow_ambiguous,
+            allow_ambiguous=eff_allow_ambiguous,
             round_digits=round_digits,
             check_ref=not no_check_ref,
+            indel_anchor=indel_anchor,  # type: ignore[arg-type]
         )
         if explain_out is not None:
-            assert isinstance(attr, np.ndarray)
             explain_out.parent.mkdir(parents=True, exist_ok=True)
+            attr_fields: dict[str, np.ndarray] = {}
+            if explain_mode == "both":
+                assert isinstance(attr, tuple)
+                attr_fields["importance"] = attr[0]
+                attr_fields["hypothetical"] = attr[1]
+            else:
+                assert isinstance(attr, np.ndarray)
+                attr_fields["attributions"] = attr
             np.savez_compressed(
                 explain_out,
-                attributions=attr,
+                **attr_fields,
                 wt_sequences=np.asarray([r.wt_seq for r in results]),
                 alt_sequences=np.asarray([r.alt_seq for r in results]),
                 chrom=np.asarray([r.chrom for r in results]),
@@ -1106,10 +1286,11 @@ def cmd_variants(
         return
 
     assert input_path is not None
+    model = next(iter(models.values()))
 
     if wt_seq is not None:
         header, rows, alt_idx = _read_table(input_path, seq_col=alt_col, has_header=not no_header)
-        alt_seqs = [row[alt_idx].strip().upper() for row in rows]
+        alt_seqs = _extract_col(rows, alt_idx, alt_col, upper=True)
         wt_input: str | list[str] = wt_seq.strip().upper()
         seq_ids, _ = _extract_seq_ids(header, rows, alt_idx)
     else:
@@ -1138,16 +1319,16 @@ def cmd_variants(
             header = ["wt", "alt"] + [f"col{i}" for i in range(2, len(raw_rows[0]))]
             rows = raw_rows
             wt_idx, alt_idx = 0, 1
-        wt_input = [row[wt_idx].strip().upper() for row in rows]
-        alt_seqs = [row[alt_idx].strip().upper() for row in rows]
+        wt_input = _extract_col(rows, wt_idx, wt_col, upper=True)
+        alt_seqs = _extract_col(rows, alt_idx, alt_col, upper=True)
         seq_ids, _ = _extract_seq_ids(header, rows, alt_idx)
 
     res = model.score_variants(
         wt_input,
         alt_seqs,
-        backend=backend,  # type: ignore[arg-type]
+        backend=eff_backend,  # type: ignore[arg-type]
         dtype=dtype,
-        allow_ambiguous=allow_ambiguous,
+        allow_ambiguous=eff_allow_ambiguous,
         round_digits=round_digits,
     )
 
@@ -1155,15 +1336,24 @@ def cmd_variants(
         attr = model.explain_variants(
             wt_input,
             alt_seqs,
-            mode="importance",
-            backend=backend,  # type: ignore[arg-type]
+            mode=explain_mode,  # type: ignore[arg-type]
+            backend=eff_backend,  # type: ignore[arg-type]
             space=space,  # type: ignore[arg-type]
             dtype=dtype,
+            allow_ambiguous=eff_allow_ambiguous,
         )
         explain_out.parent.mkdir(parents=True, exist_ok=True)
+        attr_fields = {}
+        if explain_mode == "both":
+            assert isinstance(attr, tuple)
+            attr_fields["importance"] = attr[0]
+            attr_fields["hypothetical"] = attr[1]
+        else:
+            assert isinstance(attr, np.ndarray)
+            attr_fields["attributions"] = attr
         np.savez_compressed(
             explain_out,
-            attributions=attr,
+            **attr_fields,
             wt_sequences=np.asarray([wt_input] * len(alt_seqs) if isinstance(wt_input, str) else wt_input),
             alt_sequences=np.asarray(alt_seqs),
             seq_ids=np.asarray(seq_ids),
@@ -1292,6 +1482,10 @@ def cmd_train(
             targets.append(float(raw_tgt))
 
     if grid_search:
+        if not (0.0 < val_fraction < 1.0):
+            raise click.ClickException(
+                f"--grid-search requires --val-fraction in (0, 1), got {val_fraction}."
+            )
         res, table = grid_search_svr(
             seqs,
             targets,
@@ -1485,6 +1679,8 @@ def cmd_benchmark(
 @click.option("--space", type=click.Choice(["output", "linear"]), default="output", show_default=True)
 @click.option("--backend", type=click.Choice(["auto", "numba", "cupy"]), default="auto", show_default=True)
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64", show_default=True)
+@click.option("--allow-ambiguous", is_flag=True, help="Return NaN attributions for non-ACGT sequences.")
+@click.option("--batch-size", type=int, default=None, help="Optional batch size override for GPU/host accumulation.")
 @click.option(
     "--plot",
     "plot_path",
@@ -1514,6 +1710,8 @@ def cmd_explain(
     space: str,
     backend: str,
     dtype: str,
+    allow_ambiguous: bool,
+    batch_size: int | None,
     plot_path: Path | None,
     plot_index: int,
     cache_dir: Path | None,
@@ -1527,7 +1725,7 @@ def cmd_explain(
 
     model = load_model(model_ref, cache_dir=cache_dir)
     header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
-    seqs = [row[col_idx].strip().upper() for row in rows]
+    seqs = _extract_col(rows, col_idx, seq_col, upper=True)
     seq_ids, has_ids = _extract_seq_ids(header, rows, col_idx)
     if plot_path is not None and not (0 <= plot_index < len(seqs)):
         raise click.ClickException(
@@ -1545,6 +1743,8 @@ def cmd_explain(
         backend=backend,  # type: ignore[arg-type]
         space=space,  # type: ignore[arg-type]
         dtype=dtype,
+        allow_ambiguous=allow_ambiguous,
+        batch_size=batch_size,
     )
 
     if plot_path is not None:
@@ -1565,13 +1765,18 @@ def cmd_explain(
     if mode == "both":
         assert output_path is not None and isinstance(result, tuple)
         imp, hyp = result
-        codes, _ = encode_uint8(seqs, expected_length=model.seq_length, allow_ambiguous=False)
+        codes, valid_m = encode_uint8(
+            seqs, expected_length=model.seq_length, allow_ambiguous=allow_ambiguous
+        )
+        oh = np.zeros((codes.shape[0], 4, model.seq_length), dtype=np.uint8)
+        if np.any(valid_m):
+            oh[valid_m] = _onehot_3d(codes[valid_m])
         output_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             output_path,
             importance=imp,
             hypothetical=hyp,
-            onehot=_onehot_3d(codes),
+            onehot=oh,
             sequences=np.asarray(seqs),
             seq_ids=np.asarray(seq_ids),
         )
@@ -1634,6 +1839,8 @@ def cmd_explain(
 @click.option("--space", type=click.Choice(["output", "linear"]), default="output", show_default=True)
 @click.option("--backend", type=click.Choice(["auto", "numba", "cupy"]), default="auto", show_default=True)
 @click.option("--dtype", type=click.Choice(["float64", "float32"]), default="float64", show_default=True)
+@click.option("--allow-ambiguous", is_flag=True, help="Return NaN ISM deltas for non-ACGT sequences.")
+@click.option("--batch-size", type=int, default=None, help="Optional batch size override for GPU/host accumulation.")
 @click.option(
     "--plot",
     "plot_path",
@@ -1658,6 +1865,8 @@ def cmd_ism(
     space: str,
     backend: str,
     dtype: str,
+    allow_ambiguous: bool,
+    batch_size: int | None,
     plot_path: Path | None,
     plot_index: int,
     cache_dir: Path | None,
@@ -1665,7 +1874,7 @@ def cmd_ism(
     """Compute exact single-base in silico mutagenesis (ISM) score deltas (TSV or FASTA; plain or .gz)."""
     model = load_model(model_ref, cache_dir=cache_dir)
     header, rows, col_idx = _read_table(input_path, seq_col=seq_col, has_header=not no_header)
-    seqs = [row[col_idx].strip().upper() for row in rows]
+    seqs = _extract_col(rows, col_idx, seq_col, upper=True)
     seq_ids, has_ids = _extract_seq_ids(header, rows, col_idx)
     if plot_path is not None and not (0 <= plot_index < len(seqs)):
         raise click.ClickException(
@@ -1676,6 +1885,8 @@ def cmd_ism(
         backend=backend,  # type: ignore[arg-type]
         space=space,  # type: ignore[arg-type]
         dtype=dtype,
+        allow_ambiguous=allow_ambiguous,
+        batch_size=batch_size,
     )
 
     if plot_path is not None:
